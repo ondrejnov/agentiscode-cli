@@ -15,12 +15,21 @@ session-loop logikou jako Claude Code:
 
   - session_start: {session_id}              (jakmile je znám sessionID)
   - part: {part}                             (libovolný OpenCode message Part)
+  - background_wait: {jobs}                  (agent stojí, `run` čeká na úlohy na pozadí)
   - error: {message, error}
   - stderr: {line}
   - raw: {event}                             (nerozpoznaný řádek)
 
 Prompt se posílá přes stdin, aby se nevešel jen do argv a aby OpenCode dostal
 celé zadání přímo jako zprávu, ne jako přílohu.
+
+Úlohy na pozadí: když agentovi skončí turn a v session ještě běží úloha na
+pozadí (typicky dev server), ``opencode run`` vypíše ``background_wait`` a čeká,
+až úloha skončí a agenta znovu probudí. Chybu turnu (např. vyčerpaný limit
+předplatného) přitom vypíše až po doběhnutí všech úloh — u dev serveru tedy
+nikdy a běh visí. Runner proto po ``background_wait`` stav session ověřuje přes
+``opencode api``; když poslední turn selhal, vydá ``error`` a ``opencode run``
+ukončí (OpenCode při tom úlohy na pozadí uklidí).
 """
 
 from __future__ import annotations
@@ -31,11 +40,53 @@ import json
 import os
 import shlex
 import shutil
+import signal
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Sequence
 
-from agentiscode.procutil import IS_WINDOWS, command_argv, spawn_kwargs
+from agentiscode.procutil import IS_WINDOWS, command_argv, kill_tree, signal_group, spawn_kwargs
 from agentiscode.stream_reader import unbounded_line_reader as _unbounded_line_reader
+
+#: Jak často (s) při čekání na úlohy na pozadí ověřit, jestli turn agenta neselhal.
+BACKGROUND_CHECK_INTERVAL_SEC = 30.0
+#: Lhůta (s) na dotaz ``opencode api`` na stav session.
+_SESSION_CHECK_TIMEOUT_SEC = 30.0
+#: Lhůta (s) mezi SIGTERM a SIGKILL pro ``opencode run`` ukončovaný po selhání turnu.
+_TERMINATE_GRACE_SEC = 5.0
+
+
+def failed_turn_error(messages: Sequence[Any]) -> Optional[Dict[str, Any]]:
+    """Chyba posledního turnu, pokud session stojí po neúspěchu, jinak ``None``.
+
+    ``messages`` jsou zprávy session od nejnovější (``GET /api/session/:id/message``).
+    Session stojí, když je nejnovější zpráva ``idle``; jedno ukončení turnu může
+    zapsat víc ``idle`` zpráv za sebou (např. ``failed`` a hned ``succeeded``),
+    proto rozhoduje celá souvislá řada ``idle`` na začátku. Stejně jako
+    ``opencode run`` bere za neúspěch každý výsledek jiný než ``succeeded``.
+    """
+    for message in messages:
+        if not isinstance(message, dict) or message.get("type") != "idle":
+            return None
+        outcome = message.get("outcome")
+        if outcome in (None, "succeeded"):
+            continue
+        error = message.get("error")
+        if isinstance(error, dict) and error.get("message"):
+            return error
+        return {"type": "unknown", "message": f"Session {outcome}"}
+    return None
+
+
+def _server_args(extra_args: Sequence[str]) -> List[str]:
+    """Volby ``--server`` / ``--standalone`` z ``extra_args``, ať ``opencode api`` míří na týž server."""
+    picked: List[str] = []
+    args = list(extra_args)
+    for index, arg in enumerate(args):
+        if arg == "--standalone" or arg.startswith("--server="):
+            picked.append(arg)
+        elif arg == "--server" and index + 1 < len(args):
+            picked += [arg, args[index + 1]]
+    return picked
 
 
 # ---------------------------------------------------------------------------
@@ -235,28 +286,72 @@ class OpenCodeRunner:
                     out.append(OpenCodeEvent("stderr", {"line": item}))
 
         produced_error = False
+        loop = asyncio.get_running_loop()
+        read_stdout_line = _unbounded_line_reader(proc.stdout)
+        pending_read: Optional["asyncio.Future[bytes]"] = None
+        # Kdy ověřit stav session; nastaví se až po `background_wait` (None = neověřovat).
+        check_at: Optional[float] = None
+        waiting_jobs: List[Any] = []
+        kill_handle: Optional[asyncio.TimerHandle] = None
         try:
             timeout = cfg.timeout_sec if cfg.timeout_sec and cfg.timeout_sec > 0 else None
-            deadline = (asyncio.get_event_loop().time() + timeout) if timeout else None
-            read_stdout_line = _unbounded_line_reader(proc.stdout)
+            deadline = (loop.time() + timeout) if timeout else None
 
             while True:
                 for ev in await _drain_stderr_nonblocking():
                     yield ev
 
-                read_coro = read_stdout_line()
-                if deadline is not None:
-                    remaining = deadline - asyncio.get_event_loop().time()
-                    if remaining <= 0:
+                # Čtení řádku se při čekání na timeout/kontrolu nepřerušuje — rozečtený
+                # řádek zůstane v `pending_read` pro další kolo.
+                if pending_read is None:
+                    pending_read = asyncio.ensure_future(read_stdout_line())
+                wakeups = [at for at in (deadline, check_at) if at is not None]
+                wait = max(min(wakeups) - loop.time(), 0.0) if wakeups else None
+                done, _ = await asyncio.wait({pending_read}, timeout=wait)
+                if not done:
+                    now = loop.time()
+                    if deadline is not None and now >= deadline:
                         proc.kill()
+                        produced_error = True
                         yield OpenCodeEvent("error", {"message": f"timeout po {timeout}s"})
                         return
-                    line_bytes = await asyncio.wait_for(read_coro, timeout=remaining)
-                else:
-                    line_bytes = await read_coro
+                    if check_at is not None and now >= check_at:
+                        error = await self._failed_turn_error()
+                        if error is None:
+                            check_at = loop.time() + BACKGROUND_CHECK_INTERVAL_SEC
+                            continue
+                        check_at = None
+                        produced_error = True
+                        self.last_error = error
+                        titles = ", ".join(
+                            str(job.get("title") or job.get("id")) for job in waiting_jobs if isinstance(job, dict)
+                        )
+                        yield OpenCodeEvent(
+                            "stderr",
+                            {
+                                "line": "[agentiscode] turn agenta selhal a opencode run čeká jen na úlohy na pozadí"
+                                + (f" ({titles})" if titles else "")
+                                + " — ukončuji ho"
+                            },
+                            session_id=self.session_id,
+                        )
+                        yield OpenCodeEvent(
+                            "error",
+                            {"message": error.get("message") or "OpenCode selhal", "error": error},
+                            session_id=self.session_id,
+                        )
+                        # SIGTERM: `opencode run` přeruší session a úlohy na pozadí odstraní.
+                        signal_group(proc, signal.SIGTERM)
+                        kill_handle = loop.call_later(_TERMINATE_GRACE_SEC, kill_tree, proc)
+                    continue
 
+                line_bytes = pending_read.result()
+                pending_read = None
                 if not line_bytes:
                     break
+                if check_at is not None:
+                    # Agent zase pracuje — další kontrola až po chvíli ticha.
+                    check_at = loop.time() + BACKGROUND_CHECK_INTERVAL_SEC
 
                 line = line_bytes.decode("utf-8", errors="replace").strip()
                 if not line:
@@ -272,12 +367,21 @@ class OpenCodeRunner:
                 for normalized in self._normalize(event):
                     if normalized.type == "error":
                         produced_error = True
+                    elif normalized.type == "background_wait" and kill_handle is None:
+                        waiting_jobs = normalized.data.get("jobs") or []
+                        check_at = loop.time()
                     yield normalized
         finally:
+            if pending_read is not None and not pending_read.done():
+                pending_read.cancel()
+                with contextlib.suppress(BaseException):
+                    await pending_read
             try:
                 await proc.wait()
             except Exception:
                 pass
+            if kill_handle is not None:
+                kill_handle.cancel()
             with contextlib.suppress(BaseException):
                 await stderr_task
             self.last_exit_code = proc.returncode
@@ -309,6 +413,43 @@ class OpenCodeRunner:
                     },
                 )
 
+    async def _failed_turn_error(self) -> Optional[Dict[str, Any]]:
+        """Zeptá se serveru OpenCode na nejnovější zprávy session; viz :func:`failed_turn_error`.
+
+        Když se dotaz nepovede, vrátí ``None`` — o ukončení se pak rozhodne při
+        další kontrole.
+        """
+        if not self.session_id:
+            return None
+        cfg = self.config
+        args = ["api", *_server_args(cfg.extra_args), "GET", f"/api/session/{self.session_id}/message"]
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *command_argv(cfg.command, args),
+                cwd=cfg.cwd,
+                env={**os.environ, **cfg.env},
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                **spawn_kwargs(),
+            )
+        except OSError:
+            return None
+        try:
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=_SESSION_CHECK_TIMEOUT_SEC)
+        except asyncio.TimeoutError:
+            return None
+        finally:
+            kill_tree(proc)  # no-op, pokud už skončil
+        if proc.returncode != 0:
+            return None
+        try:
+            payload = json.loads(stdout)
+        except ValueError:
+            return None
+        messages = payload.get("data") if isinstance(payload, dict) else None
+        return failed_turn_error(messages) if isinstance(messages, list) else None
+
     # -- normalizace -------------------------------------------------------
 
     def _normalize(self, event: Dict[str, Any]) -> List[OpenCodeEvent]:
@@ -331,6 +472,16 @@ class OpenCodeRunner:
             message = error.get("message") or "OpenCode selhal"
             self.last_error = error
             out.append(OpenCodeEvent("error", {"message": message, "error": error}, raw=event, session_id=session_id))
+        elif event.get("type") == "background_wait":
+            jobs = event.get("jobs")
+            out.append(
+                OpenCodeEvent(
+                    "background_wait",
+                    {"jobs": jobs if isinstance(jobs, list) else []},
+                    raw=event,
+                    session_id=session_id,
+                )
+            )
         elif isinstance(part, dict):
             if part.get("type") == "step-finish":
                 self._capture_usage(part)

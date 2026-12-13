@@ -93,6 +93,8 @@ def test_tool_title_handles_both_naming_conventions() -> None:
     assert tool_title("Read", {"file_path": "/w/app/main.py"}) == "/w/app/main.py"
     assert tool_title("bash", {"command": "ls -la"}) == "ls -la"
     assert tool_title("bash", {"description": "list files", "command": "ls"}) == "list files"
+    assert tool_title("skill", {"id": "ultracode-workflow"}) == "ultracode-workflow"
+    assert tool_title("Skill", {"skill": "tavily-search"}) == "tavily-search"
     assert tool_title("mystery", {"x": 1}) == "mystery"
 
 

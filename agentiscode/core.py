@@ -185,7 +185,7 @@ def tool_title(name: Optional[str], raw_input: Any) -> str:
         desc = raw_input.get("description")
         return _truncate(desc) if isinstance(desc, str) and desc.strip() else fallback
     if nl == "skill":
-        skill = raw_input.get("skill") or raw_input.get("name")
+        skill = raw_input.get("skill") or raw_input.get("name") or raw_input.get("id")
         return _truncate(skill) if isinstance(skill, str) and skill.strip() else fallback
     return fallback
 

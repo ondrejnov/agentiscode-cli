@@ -273,3 +273,200 @@ def test_stream_parses_json_lines(monkeypatch) -> None:
 
     events = asyncio.run(collect_events())
     assert [e.type for e in events] == ["session_start", "part"]
+
+
+# ---------------------------------------------------------------------------
+# Čekání na úlohy na pozadí po selhaném turnu
+# ---------------------------------------------------------------------------
+
+_LIMIT_ERROR = {"type": "provider.chatgpt-limit", "message": "ChatGPT usage limit reached."}
+
+
+def test_failed_turn_error_reads_leading_idle_run() -> None:
+    from agentiscode.runners.opencode import failed_turn_error
+
+    # Skutečný tvar z OpenCode 2.5: po selhání zapíše `failed` a hned `succeeded`.
+    messages = [
+        {"type": "idle", "outcome": "succeeded"},
+        {"type": "idle", "outcome": "failed", "error": _LIMIT_ERROR},
+        {"type": "assistant", "finish": "error", "error": _LIMIT_ERROR},
+    ]
+    assert failed_turn_error(messages) == _LIMIT_ERROR
+    assert failed_turn_error([{"type": "idle", "outcome": "interrupted"}]) == {
+        "type": "unknown",
+        "message": "Session interrupted",
+    }
+
+
+def test_failed_turn_error_ignores_running_or_successful_session() -> None:
+    from agentiscode.runners.opencode import failed_turn_error
+
+    old_failure = {"type": "idle", "outcome": "failed", "error": _LIMIT_ERROR}
+    assert failed_turn_error([]) is None
+    assert failed_turn_error([{"type": "idle", "outcome": "succeeded"}, {"type": "assistant"}, old_failure]) is None
+    # Agent už zase pracuje (nejnovější zpráva není idle).
+    assert failed_turn_error([{"type": "assistant"}, old_failure]) is None
+
+
+def test_normalize_background_wait() -> None:
+    client = OpenCodeRunner(config=OpenCodeRunConfig(command="opencode"))
+    client.session_id = "ses_1"
+
+    events = client._normalize(
+        {
+            "type": "background_wait",
+            "sessionID": "ses_1",
+            "jobs": [{"id": "sh_1", "kind": "shell", "title": "npm run dev"}],
+        }
+    )
+
+    assert [(e.type, e.data) for e in events] == [
+        ("background_wait", {"jobs": [{"id": "sh_1", "kind": "shell", "title": "npm run dev"}]})
+    ]
+
+
+def test_server_args_forwards_server_selection() -> None:
+    from agentiscode.runners.opencode import _server_args
+
+    assert _server_args(["--server", "http://x:1", "--title", "t"]) == ["--server", "http://x:1"]
+    assert _server_args(["--server=http://x:1", "--standalone"]) == ["--server=http://x:1", "--standalone"]
+    assert _server_args(["--title", "t"]) == []
+
+
+class _HangingStream(_FakeStream):
+    """Vrátí zadané řádky a pak čeká (jako `opencode run` čekající na dev server), dokud se nezavře."""
+
+    def __init__(self, lines: list[str]) -> None:
+        super().__init__(lines)
+        self.closed = asyncio.Event()
+
+    async def read(self, n: int = -1) -> bytes:
+        if not self._buffer:
+            await self.closed.wait()
+        return await super().read(n)
+
+
+class _HangingProcess:
+    pid = 0
+
+    def __init__(self, stdout_lines: list[str]) -> None:
+        self.stdin = _FakeStdin()
+        self.stdout = _HangingStream(stdout_lines)
+        self.stderr = _HangingStream([])
+        self.returncode: int | None = None
+        self.signals: list[int] = []
+
+    def end(self, returncode: int) -> None:
+        if self.returncode is None:
+            self.returncode = returncode
+        self.stdout.closed.set()
+        self.stderr.closed.set()
+
+    def kill(self) -> None:
+        self.end(-9)
+
+    async def wait(self) -> int:
+        await self.stdout.closed.wait()
+        assert self.returncode is not None
+        return self.returncode
+
+
+class _ApiProcess:
+    def __init__(self, messages: list[dict[str, Any]]) -> None:
+        self.returncode = 0
+        self._stdout = json.dumps({"data": messages}).encode()
+
+    async def communicate(self) -> tuple[bytes, bytes]:
+        return self._stdout, b""
+
+
+def _run_with_background_wait(monkeypatch, api_answers: list[list[dict[str, Any]]]) -> dict[str, Any]:
+    import signal as _signal
+
+    lines = [
+        json.dumps({"type": "step_finish", "sessionID": "ses_1", "part": {"type": "step-finish", "tokens": {}}}) + "\n",
+        json.dumps(
+            {
+                "type": "background_wait",
+                "sessionID": "ses_1",
+                "jobs": [{"id": "sh_1", "kind": "shell", "title": "npm run dev"}],
+            }
+        )
+        + "\n",
+    ]
+    run_proc = _HangingProcess(lines)
+    api_calls: list[str] = []
+
+    async def fake_create_subprocess_exec(*args: Any, **kwargs: Any) -> Any:
+        command = args[-1]
+        if " api " not in command:
+            return run_proc
+        api_calls.append(command)
+        return _ApiProcess(api_answers[min(len(api_calls), len(api_answers)) - 1])
+
+    def fake_signal_group(proc: Any, signum: int) -> None:
+        proc.signals.append(signum)
+        if signum == _signal.SIGTERM:
+            proc.end(143)
+
+    monkeypatch.setattr("agentiscode.runners.opencode.asyncio.create_subprocess_exec", fake_create_subprocess_exec)
+    monkeypatch.setattr("agentiscode.runners.opencode.signal_group", fake_signal_group)
+    monkeypatch.setattr("agentiscode.runners.opencode.kill_tree", lambda proc: None)
+    monkeypatch.setattr("agentiscode.runners.opencode.BACKGROUND_CHECK_INTERVAL_SEC", 0.01)
+
+    async def collect() -> tuple[list[OpenCodeEvent], OpenCodeRunner]:
+        client = OpenCodeRunner(config=OpenCodeRunConfig(command="opencode", extra_args=["--server", "http://oc:1"]))
+        events = [event async for event in client.stream("Ahoj")]
+        return events, client
+
+    events, client = asyncio.run(asyncio.wait_for(collect(), timeout=5))
+    return {"events": events, "client": client, "proc": run_proc, "api_calls": api_calls}
+
+
+def test_stream_ends_run_waiting_on_background_jobs_after_failed_turn(monkeypatch) -> None:
+    import signal as _signal
+
+    failed = [
+        {"type": "idle", "outcome": "succeeded"},
+        {"type": "idle", "outcome": "failed", "error": _LIMIT_ERROR},
+        {"type": "assistant", "error": _LIMIT_ERROR},
+    ]
+    result = _run_with_background_wait(monkeypatch, [failed])
+    events = result["events"]
+
+    assert [e.type for e in events] == ["session_start", "part", "background_wait", "stderr", "error"]
+    assert "npm run dev" in events[3].data["line"]
+    assert events[4].data == {"message": "ChatGPT usage limit reached.", "error": _LIMIT_ERROR}
+    assert result["client"].last_error == _LIMIT_ERROR
+    assert result["proc"].signals == [_signal.SIGTERM]
+    # Exit kód po SIGTERM už nepřidá druhou, obecnou chybu.
+    assert sum(e.type == "error" for e in events) == 1
+    assert result["api_calls"] == ["exec opencode api --server http://oc:1 GET /api/session/ses_1/message"]
+
+
+def test_stream_keeps_waiting_while_turn_succeeded_and_rechecks(monkeypatch) -> None:
+    succeeded = [{"type": "idle", "outcome": "succeeded"}, {"type": "assistant"}]
+    failed = [{"type": "idle", "outcome": "failed", "error": _LIMIT_ERROR}, {"type": "assistant"}]
+
+    result = _run_with_background_wait(monkeypatch, [succeeded, succeeded, failed])
+
+    assert len(result["api_calls"]) == 3
+    assert [e.type for e in result["events"]][-1] == "error"
+
+
+def test_stream_timeout_kills_silent_process(monkeypatch) -> None:
+    run_proc = _HangingProcess([])
+
+    async def fake_create_subprocess_exec(*args: Any, **kwargs: Any) -> Any:
+        return run_proc
+
+    monkeypatch.setattr("agentiscode.runners.opencode.asyncio.create_subprocess_exec", fake_create_subprocess_exec)
+
+    async def collect() -> list[dict[str, Any]]:
+        client = OpenCodeRunner(config=OpenCodeRunConfig(command="opencode", timeout_sec=0.05))
+        return [{"type": event.type, **event.data} async for event in client.stream("Ahoj")]
+
+    events = asyncio.run(asyncio.wait_for(collect(), timeout=5))
+
+    assert events == [{"type": "error", "message": "timeout po 0.05s"}]
+    assert run_proc.returncode == -9
