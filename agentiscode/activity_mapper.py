@@ -41,7 +41,7 @@ import copy
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Set
 
 from agentiscode.runners.claude import ClaudeEvent
 
@@ -126,17 +126,12 @@ def _normalize_tool_input(name: Optional[str], raw_input: Any, cwd: Optional[str
             if src in inp and dst not in inp and inp[src] is not None:
                 inp[dst] = inp[src]
 
-    if nl == "read":
-        _alias(("file_path", "filePath"), ("notebook_path", "filePath"))
+    if nl in ("read", "edit", "multiedit", "write", "notebookedit"):
+        _alias(("file_path", "filePath"), ("notebook_path", "filePath"), ("path", "filePath"))
         path = inp.get("filePath") or inp.get("file_path")
         if isinstance(path, str) and path:
             title = _short_path(path, cwd)
-    elif nl in ("edit", "multiedit", "write", "notebookedit"):
-        _alias(("file_path", "filePath"), ("notebook_path", "filePath"))
-        path = inp.get("filePath") or inp.get("file_path")
-        if isinstance(path, str) and path:
-            title = _short_path(path, cwd)
-    elif nl == "bash":
+    elif nl in ("bash", "shell"):
         cmd = inp.get("command")
         desc = inp.get("description")
         if isinstance(desc, str) and desc.strip():
@@ -250,6 +245,9 @@ class ClaudeActivityMapper:
         # Pak finální `result` (kumulativní) už do transcriptu nepouštíme, ať se
         # tokeny nezdvojí.
         self._tokens_from_steps = False
+        # Indexy zpráv změněných od posledního `take_dirty()` — do Agentisu pak
+        # stačí poslat jen je, ne celý transcript.
+        self._dirty: Set[int] = set()
         self._init_user_message()
 
     # ------------------------------------------------------------------
@@ -259,6 +257,27 @@ class ClaudeActivityMapper:
     def snapshot(self) -> List[Dict[str, Any]]:
         """Vrátí hlubokou kopii aktuálního transcriptu (bezpečné pro odeslání)."""
         return copy.deepcopy(self._messages)
+
+    @property
+    def has_dirty(self) -> bool:
+        """Jsou v transcriptu zprávy změněné od posledního `take_dirty()`?"""
+        return bool(self._dirty)
+
+    def take_dirty(self) -> tuple[List[int], List[Dict[str, Any]]]:
+        """Vrátí indexy a hluboké kopie zpráv změněných od minulého volání a
+        značky smaže.
+
+        Agentis ukládá zprávy i jejich parts upsertem podle id, takže stačí
+        posílat jen změněné zprávy (vždy celé — pozice partu je jeho index ve
+        zprávě). Když se odeslání nepovede, vrať indexy přes `mark_dirty()`.
+        """
+        indices = sorted(self._dirty)
+        self._dirty.clear()
+        return indices, [copy.deepcopy(self._messages[i]) for i in indices]
+
+    def mark_dirty(self, indices: Iterable[int]) -> None:
+        """Znovu označí zprávy k odeslání (po neúspěšném pushi)."""
+        self._dirty.update(i for i in indices if 0 <= i < len(self._messages))
 
     def consume(self, event: ClaudeEvent) -> bool:
         """
@@ -311,14 +330,17 @@ class ClaudeActivityMapper:
             )
         self._messages.append({"info": info, "parts": parts})
         self._user_msg_idx = len(self._messages) - 1
+        self._dirty.add(self._user_msg_idx)
 
     def _ensure_assistant(self, claude_msg_id: Optional[str] = None) -> _AssistantState:
         # Pokud je aktuální assistant zpráva uzavřená nebo má jiné claude id, založ novou.
         if self._assistant is not None and not self._assistant.closed:
             if claude_msg_id is None or self._assistant.claude_msg_id is None:
                 self._assistant.claude_msg_id = self._assistant.claude_msg_id or claude_msg_id
+                self._dirty.add(self._assistant.msg_idx)
                 return self._assistant
             if self._assistant.claude_msg_id == claude_msg_id:
+                self._dirty.add(self._assistant.msg_idx)
                 return self._assistant
             # nové claude msg id → uzavři předchozí (dopíše mu step-finish)
             self._close_assistant(self._assistant)
@@ -347,6 +369,7 @@ class ClaudeActivityMapper:
             msg_idx=len(self._messages) - 1,
             claude_msg_id=claude_msg_id,
         )
+        self._dirty.add(self._assistant.msg_idx)
         return self._assistant
 
     def _assistant_message_id(self, state: _AssistantState) -> str:
@@ -365,6 +388,7 @@ class ClaudeActivityMapper:
         new_session_id = _ses_id_from(self._claude_session_id)
         if new_session_id != self.session_id:
             self.session_id = new_session_id
+            self._dirty.update(range(len(self._messages)))
             for entry in self._messages:
                 entry["info"]["sessionID"] = self.session_id
                 for part in entry["parts"]:
@@ -460,7 +484,7 @@ class ClaudeActivityMapper:
         if not call_id:
             return False
         # Najdi ToolPart napříč zprávami (může být v dřívější assistant zprávě)
-        part = self._find_tool_part(call_id)
+        msg_idx, part = self._find_tool_entry(call_id)
         if part is None and ("name" in data or "input" in data):
             self._on_tool_use(
                 {
@@ -470,9 +494,10 @@ class ClaudeActivityMapper:
                     "message_id": data.get("message_id"),
                 }
             )
-            part = self._find_tool_part(call_id)
-        if part is None:
+            msg_idx, part = self._find_tool_entry(call_id)
+        if part is None or msg_idx is None:
             return False
+        self._dirty.add(msg_idx)
         is_error = bool(data.get("is_error"))
         old_state = part.get("state") or {}
         content = data.get("content")
@@ -539,6 +564,7 @@ class ClaudeActivityMapper:
         Voláno při přechodu na nové claude msg id nebo na finálním `result`."""
         if state.closed:
             return False
+        self._dirty.add(state.msg_idx)
         info = self._messages[state.msg_idx]["info"]
         parts = self._messages[state.msg_idx]["parts"]
         now = _now()
@@ -630,13 +656,14 @@ class ClaudeActivityMapper:
             return False
         info["time"].setdefault("completed", _now())
         info["finish"] = "stop"
+        self._dirty.add(len(self._messages) - 1)
         return True
 
     def close_background_tools(self) -> bool:
         """Na konci běhu uzavře úlohy na pozadí, jejichž konec nepřišel — proces
         zanikl spolu s agentem, takže je označí jako chybu."""
         changed = False
-        for entry in self._messages:
+        for msg_idx, entry in enumerate(self._messages):
             for part in entry["parts"]:
                 tool_state = part.get("state")
                 if part.get("type") != "tool" or not isinstance(tool_state, dict):
@@ -654,6 +681,7 @@ class ClaudeActivityMapper:
                     "metadata": tool_state.get("metadata") or {},
                     "time": time_obj,
                 }
+                self._dirty.add(msg_idx)
                 changed = True
         return changed
 
@@ -662,12 +690,15 @@ class ClaudeActivityMapper:
     # ------------------------------------------------------------------
 
     def _find_tool_part(self, call_id: str) -> Optional[Dict[str, Any]]:
+        return self._find_tool_entry(call_id)[1]
+
+    def _find_tool_entry(self, call_id: str) -> tuple[Optional[int], Optional[Dict[str, Any]]]:
         # Nejprve v aktuální assistant zprávě, pak hledej zpětně.
-        for entry in reversed(self._messages):
-            for part in entry["parts"]:
+        for msg_idx in range(len(self._messages) - 1, -1, -1):
+            for part in self._messages[msg_idx]["parts"]:
                 if part.get("type") == "tool" and part.get("callID") == call_id:
-                    return part
-        return None
+                    return msg_idx, part
+        return None, None
 
     @staticmethod
     def _stringify_tool_output(content: Any) -> str:

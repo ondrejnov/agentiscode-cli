@@ -101,34 +101,21 @@ def test_tool_title_handles_both_naming_conventions() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_opencode_translator_emits_text_deltas_and_dedups_tools() -> None:
+def test_opencode_translator_forwards_text_deltas_and_tool_result() -> None:
     translate = _OpenCodeTranslator()
     events: list[AgentEvent] = []
     for native in [
         OpenCodeEvent("session_start", {"session_id": "ses_1"}),
         OpenCodeEvent("part", {"part": {"id": "p1", "type": "text", "text": "Hel"}}),
-        OpenCodeEvent("part", {"part": {"id": "p1", "type": "text", "text": "Hello"}}),
-        OpenCodeEvent("tool_before", {"callID": "c1", "tool": "bash", "input": {"command": "ls"}}),
+        OpenCodeEvent("part", {"part": {"id": "p1", "type": "text", "text": "lo"}}),
         OpenCodeEvent(
             "part",
             {
                 "part": {
-                    "id": "p2",
+                    "partID": "p2",
                     "type": "tool",
-                    "callID": "c1",
-                    "tool": "bash",
-                    "state": {"status": "running", "input": {"command": "ls"}},
-                }
-            },
-        ),
-        OpenCodeEvent(
-            "part",
-            {
-                "part": {
-                    "id": "p2",
-                    "type": "tool",
-                    "callID": "c1",
-                    "tool": "bash",
+                    "id": "c1",
+                    "tool": "shell",
                     "state": {"status": "completed", "input": {"command": "ls"}, "output": "file.py"},
                 }
             },
@@ -137,12 +124,10 @@ def test_opencode_translator_emits_text_deltas_and_dedups_tools() -> None:
         events.extend(translate(native))
 
     kinds = [(e.type, e.data.get("status")) for e in events]
-    # session, text(Hel), text(lo), tool running (once), tool completed
     assert kinds == [
         ("session", None),
         ("text", None),
         ("text", None),
-        ("tool", "running"),
         ("tool", "completed"),
     ]
     assert [e.data["text"] for e in events if e.type == "text"] == ["Hel", "lo"]

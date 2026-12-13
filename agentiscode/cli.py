@@ -52,6 +52,9 @@ EXIT_RATE_LIMITED = 4
 # Rezerva po čase obnovy limitu, než se task v Agentisu znovu spustí.
 _RATE_LIMIT_RESCHEDULE_DELAY = timedelta(minutes=1)
 
+#: Jak často nejvýš se posílá aktivita do Agentisu (s); přebije ``AGENTISCODE_PUSH_INTERVAL``.
+_TELEMETRY_PUSH_INTERVAL_SEC = 1.0
+
 # Ukončení signálem se musí vejít do lhůty volajícího (agentis-workflow dává
 # kroku 5 s mezi SIGTERM a SIGKILL): agent dostane SIGTERM a tuto lhůtu na úklid,
 # pak SIGKILL; potom stejně tak zbylí potomci (procesy z Bash toolu, které
@@ -255,7 +258,7 @@ def _parser() -> argparse.ArgumentParser:
         help="Agent runtime: opencode | claude | claude-p (aliasy: cloud, claudecode, oc, cp).",
     )
     parser.add_argument("--model", "-m", help="Model předaný agentovi.")
-    parser.add_argument("--effort", "-e", help="Reasoning effort (Claude: --effort, OpenCode: --variant).")
+    parser.add_argument("--effort", "-e", help="Reasoning effort (Claude: --effort, OpenCode: model#variant).")
     parser.add_argument("--agent", help="Pojmenovaný agent / mode CLI.")
     parser.add_argument("--cwd", help="Pracovní adresář (default: aktuální).")
     parser.add_argument("--resume", metavar="SESSION_ID", help="Naváže na existující session.")
@@ -547,6 +550,18 @@ async def _run(
     return exit_code
 
 
+def _telemetry_push_interval() -> float:
+    """Interval slučování aktivity z ``AGENTISCODE_PUSH_INTERVAL`` (0 = posílat každou změnu hned)."""
+    raw = os.environ.get("AGENTISCODE_PUSH_INTERVAL", "").strip()
+    if not raw:
+        return _TELEMETRY_PUSH_INTERVAL_SEC
+    try:
+        return max(float(raw), 0.0)
+    except ValueError:
+        sys.stderr.write(f"[agentiscode] neplatné AGENTISCODE_PUSH_INTERVAL={raw!r}, používám výchozí.\n")
+        return _TELEMETRY_PUSH_INTERVAL_SEC
+
+
 def _reschedule_after_rate_limit(
     telemetry: AgentisTelemetry, result: Dict[str, Any], agentis_timezone: Optional[ZoneInfo]
 ) -> None:
@@ -658,6 +673,7 @@ def run(argv: Optional[Sequence[str]] = None) -> int:
             endpoint=args.agentis_api,
             token=args.agentis_token,
             service_token=args.agentis_service_token,
+            push_interval=_telemetry_push_interval(),
             on_error=_telemetry_error,
         )
 

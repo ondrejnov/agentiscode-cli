@@ -14,10 +14,21 @@ Posloupnost RPC volání zrcadlí websocket flow:
 
 Telemetrie je **best-effort**: žádná RPC chyba nesmí shodit samotný běh agenta,
 proto se všechna volání obalují a případná chyba se jen ohlásí přes ``on_error``.
+
+Zátěž Agentisu drží na uzdě dvě věci:
+
+- **delta** — do ``session.store_activity_log`` jdou jen zprávy změněné od
+  posledního úspěšného odeslání (Agentis je upsertuje podle id), ne celý
+  transcript při každém eventu;
+- **slučování** — s ``push_interval > 0`` odesílá aktivitu vlákno na pozadí
+  nejvýš jednou za interval, takže proud drobných eventů (textové delty) skončí
+  v jednom požadavku a HTTP neblokuje čtení výstupu agenta.
 """
 
 from __future__ import annotations
 
+import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, Optional
@@ -36,7 +47,6 @@ TASK_STATUS_TODO = 2
 class _SessionTelemetryState:
     mapper: ClaudeActivityMapper
     bound: bool = False
-    dirty: bool = False
     step_seen: bool = False
     model: Optional[str] = None
 
@@ -128,6 +138,7 @@ class AgentisTelemetry:
         token: Optional[str] = None,
         service_token: Optional[str] = None,
         timeout: float = 10.0,
+        push_interval: float = 0.0,
         client: Optional[AgentisJsonRpcClient] = None,
         on_error: Optional[Callable[[str], None]] = None,
     ) -> None:
@@ -170,6 +181,16 @@ class AgentisTelemetry:
         self._final_text_chunks: list[str] = []
         self._final_text_open = False
 
+        # Odesílání aktivity: 0 = synchronně při každé změně, > 0 = vlákno na
+        # pozadí s nejvýš jedním pushem za interval (viz docstring modulu).
+        self._push_interval = max(float(push_interval), 0.0)
+        self._lock = threading.RLock()  # stav sessions + mapperů (hlavní vlákno × pusher)
+        self._client_lock = threading.Lock()  # RPC klient není určený pro souběžná volání
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._pusher: Optional[threading.Thread] = None
+        self._last_push = 0.0
+
     def __enter__(self) -> "AgentisTelemetry":
         return self
 
@@ -177,6 +198,7 @@ class AgentisTelemetry:
         self.close()
 
     def close(self) -> None:
+        self._stop_pusher()
         if self._owns_client and self._client is not None:
             self._client.close()
 
@@ -206,7 +228,10 @@ class AgentisTelemetry:
         """Zpracuje jeden sjednocený event z běhu agenta."""
         if self.run_id is None:
             return
+        with self._lock:
+            self._handle(event)
 
+    def _handle(self, event: AgentEvent) -> None:
         event_session_id = event.data.get("session_id")
         if not isinstance(event_session_id, str) or not event_session_id:
             event_session_id = self.session_id
@@ -267,10 +292,8 @@ class AgentisTelemetry:
         native = _unified_to_native(event)
         if native is None:
             return
-        if state.mapper.consume(native):
-            state.dirty = True
-            if state.bound:
-                self._push_activity_log(event_session_id, state)
+        if state.mapper.consume(native) and state.bound:
+            self._schedule_push(event_session_id, state)
 
     def finish(self) -> None:
         """Dopošle zbylou aktivitu a uzavře run.
@@ -288,18 +311,19 @@ class AgentisTelemetry:
         """
         if self.run_id is None:
             return
+        # Od teď se posílá synchronně: závěrečný stav musí být v Agentisu dřív,
+        # než run uzavřeme.
+        self._stop_pusher()
         for session_id, state in self._sessions.items():
-            if state.mapper.close_background_tools():
-                state.dirty = True
-            if state.mapper.mark_finished():
-                state.dirty = True
+            state.mapper.close_background_tools()
+            state.mapper.mark_finished()
             if not state.bound:
                 self._bind_session(
                     session_id,
                     state,
                     primary=self.primary_session if session_id == self.session_id else False,
                 )
-            if state.bound and state.dirty:
+            if state.bound and state.mapper.has_dirty:
                 self._push_activity_log(session_id, state)
 
         status = "failed" if self._is_error else "success"
@@ -354,15 +378,54 @@ class AgentisTelemetry:
             if self.effort:
                 params["effort"] = self.effort
         state.bound = self._call_succeeded("run.store_session_id", params)
-        if state.bound and state.dirty:
+        if state.bound and state.mapper.has_dirty:
+            self._schedule_push(session_id, state)
+
+    def _schedule_push(self, session_id: str, state: _SessionTelemetryState) -> None:
+        """Odešle změny hned, nebo je (s ``push_interval``) přenechá vláknu na pozadí."""
+        if self._push_interval <= 0 or self._stop.is_set():
             self._push_activity_log(session_id, state)
+            return
+        if self._pusher is None:
+            self._pusher = threading.Thread(target=self._pusher_loop, name="agentis-telemetry", daemon=True)
+            self._pusher.start()
+        self._wake.set()
 
     def _push_activity_log(self, session_id: str, state: _SessionTelemetryState) -> None:
-        if self._call_succeeded(
-            "session.store_activity_log",
-            {"session_id": session_id, "messages": state.mapper.snapshot()},
-        ):
-            state.dirty = False
+        # Jen zprávy změněné od posledního úspěšného odeslání; Agentis je upsertuje podle id.
+        with self._lock:
+            indices, messages = state.mapper.take_dirty()
+        if not messages:
+            return
+        if not self._call_succeeded("session.store_activity_log", {"session_id": session_id, "messages": messages}):
+            # Nepovedlo se → pošlou se znovu s dalším pushem (nejpozději ve finish()).
+            with self._lock:
+                state.mapper.mark_dirty(indices)
+
+    def _pusher_loop(self) -> None:
+        while True:
+            self._wake.wait()
+            if self._stop.is_set():
+                return
+            # První změna po klidu jde ven hned, další nejdřív za `push_interval`
+            # od konce předchozího pushe → pomalý server si tempo zpomalí sám.
+            delay = self._last_push + self._push_interval - time.monotonic()
+            if delay > 0 and self._stop.wait(delay):
+                return
+            self._wake.clear()
+            with self._lock:
+                pending = [(sid, st) for sid, st in self._sessions.items() if st.bound and st.mapper.has_dirty]
+            for session_id, state in pending:
+                self._push_activity_log(session_id, state)
+            self._last_push = time.monotonic()
+
+    def _stop_pusher(self) -> None:
+        """Zastaví vlákno na pozadí; rozpracovaný push nechá doběhnout."""
+        self._stop.set()
+        self._wake.set()
+        pusher, self._pusher = self._pusher, None
+        if pusher is not None and pusher is not threading.current_thread():
+            pusher.join()
 
     def _post_final_comment(self) -> None:
         # Doručí finální odpověď do tasku jen na explicitní požadavek CLI.
@@ -407,7 +470,10 @@ class AgentisTelemetry:
         if self._client is None:
             return None
         try:
-            return self._client.call(method=method, params=params, request_id=f"agentiscode-{method}-{uuid4().hex}")
+            with self._client_lock:
+                return self._client.call(
+                    method=method, params=params, request_id=f"agentiscode-{method}-{uuid4().hex}"
+                )
         except AgentisJsonRpcError as exc:
             self._on_error(f"Agentis {method} selhalo: {exc}")
         except Exception as exc:  # noqa: BLE001

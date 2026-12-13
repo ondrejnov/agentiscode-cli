@@ -65,14 +65,18 @@ def test_build_args_places_flags_without_prompt() -> None:
         "run",
         "--format",
         "json",
-        "--dangerously-skip-permissions",
+        "--auto",
         "--model",
-        "openai/gpt-5",
+        "openai/gpt-5#high",
         "--agent",
         "build",
-        "--variant",
-        "high",
     ]
+
+
+def test_build_args_keeps_explicit_model_variant() -> None:
+    args = OpenCodeRunConfig(model="openai/gpt-5#low", variant="high").build_args()
+    assert args[args.index("--model") + 1] == "openai/gpt-5#low"
+    assert "--variant" not in args
 
 
 def test_build_args_resume_session() -> None:
@@ -174,7 +178,7 @@ def test_stream_failure_message_prefers_context_over_end_marker(monkeypatch) -> 
 
     assert error["message"].startswith("opencode skončil s kódem 1: real failure")
     assert "opencode skončil s kódem 1: --- End ---" not in error["message"]
-    assert "příkaz: /usr/bin/opencode run '<stdin>' --format json --dangerously-skip-permissions" in error["message"]
+    assert "příkaz: /usr/bin/opencode run '<stdin>' --format json --auto" in error["message"]
     assert "cwd: /work/project" in error["message"]
     assert "stdout neparsované řádky (posledních 20):\nnon-json diagnostic" in error["message"]
     assert "tajny prompt" not in error["message"]
@@ -206,116 +210,12 @@ def test_normalize_emits_session_start_once_then_part() -> None:
     assert second[0].session_id == "ses_1"
 
 
-def test_normalize_tool_execute_before_emits_tool_before() -> None:
+def test_normalize_error_extracts_message() -> None:
     client = OpenCodeRunner(config=OpenCodeRunConfig(command="opencode"))
     client.session_id = "ses_1"
 
     events = client._normalize(
-        {
-            "source": "opencode-tool-stream",
-            "type": "tool.execute.before",
-            "sessionID": "ses_1",
-            "callID": "call_abc",
-            "tool": "bash",
-            "input": {"command": "wc -l example.md", "workdir": "/var/www/agentis"},
-        }
-    )
-
-    assert [e.type for e in events] == ["tool_before"]
-    assert events[0].data == {
-        "callID": "call_abc",
-        "tool": "bash",
-        "input": {"command": "wc -l example.md", "workdir": "/var/www/agentis"},
-    }
-
-
-def test_normalize_vscode_stream_tool_part_updated_emits_part() -> None:
-    client = OpenCodeRunner(config=OpenCodeRunConfig(command="opencode"))
-
-    events = client._normalize(
-        {
-            "source": "stream",
-            "type": "message.part.updated",
-            "properties": {
-                "sessionID": "ses_1",
-                "part": {
-                    "id": "prt_tool",
-                    "messageID": "msg_1",
-                    "sessionID": "ses_1",
-                    "type": "tool",
-                    "tool": "read",
-                    "callID": "call_read",
-                    "state": {
-                        "status": "completed",
-                        "input": {"filePath": "/tmp/agentis.log"},
-                        "output": "ok",
-                    },
-                },
-            },
-        }
-    )
-
-    assert [e.type for e in events] == ["session_start", "part"]
-    assert events[0].data == {"session_id": "ses_1"}
-    assert events[1].data["part"]["callID"] == "call_read"
-    assert events[1].data["part"]["state"]["status"] == "completed"
-
-
-def test_normalize_vscode_stream_uses_session_id_from_part() -> None:
-    client = OpenCodeRunner(config=OpenCodeRunConfig(command="opencode"))
-
-    events = client._normalize(
-        {
-            "source": "stream",
-            "type": "message.part.updated",
-            "properties": {
-                "part": {
-                    "id": "prt_tool",
-                    "messageID": "msg_1",
-                    "sessionID": "ses_from_part",
-                    "type": "tool",
-                    "tool": "bash",
-                    "callID": "call_bash",
-                    "state": {"status": "completed", "input": {"command": "true"}, "output": ""},
-                },
-            },
-        }
-    )
-
-    assert [event.type for event in events] == ["session_start", "part"]
-    assert all(event.session_id == "ses_from_part" for event in events)
-
-
-def test_normalize_vscode_stream_ignores_nested_text_parts() -> None:
-    client = OpenCodeRunner(config=OpenCodeRunConfig(command="opencode"))
-    client.session_id = "ses_1"
-
-    events = client._normalize(
-        {
-            "source": "stream",
-            "type": "message.part.updated",
-            "properties": {
-                "sessionID": "ses_1",
-                "part": {
-                    "id": "prt_user",
-                    "messageID": "msg_user",
-                    "sessionID": "ses_1",
-                    "type": "text",
-                    "text": "user prompt",
-                },
-            },
-        }
-    )
-
-    assert [e.type for e in events] == ["raw"]
-
-
-def test_normalize_error_extracts_nested_message() -> None:
-    client = OpenCodeRunner(config=OpenCodeRunConfig(command="opencode"))
-    client.session_id = "ses_1"
-
-    events = client._normalize(
-        {"type": "error", "sessionID": "ses_1", "error": {"name": "APIError", "data": {"message": "no endpoints"}}}
+        {"type": "error", "sessionID": "ses_1", "error": {"type": "unknown", "message": "no endpoints"}}
     )
 
     assert [e.type for e in events] == ["error"]

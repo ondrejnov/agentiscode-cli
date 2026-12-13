@@ -4,7 +4,8 @@ from typing import Any
 
 import pytest
 
-from agentiscode.core import AgentEvent
+from agentiscode.core import AgentEvent, _OpenCodeTranslator
+from agentiscode.runners.opencode import OpenCodeRunner
 from agentiscode.telemetry import AgentisTelemetry, _unified_to_native
 
 
@@ -33,6 +34,28 @@ class FakeClient:
 
     def params_for(self, method: str) -> dict[str, Any]:
         return next(c["params"] for c in self.calls if c["method"] == method)
+
+    def transcripts(self, session_id: str | None = None) -> list[list[dict[str, Any]]]:
+        """Stav transcriptu v Agentisu po každém `session.store_activity_log`.
+
+        Telemetrie posílá jen změněné zprávy; Agentis je upsertuje podle id
+        (pořadí = první výskyt). Tady skládáme totéž.
+        """
+        stored: dict[str, dict[str, Any]] = {}
+        states: list[list[dict[str, Any]]] = []
+        for call in self.calls:
+            if call["method"] != "session.store_activity_log":
+                continue
+            if session_id is not None and call["params"]["session_id"] != session_id:
+                continue
+            for message in call["params"]["messages"]:
+                stored[message["info"]["id"]] = message
+            states.append(list(stored.values()))
+        return states
+
+    def transcript(self, session_id: str | None = None) -> list[dict[str, Any]]:
+        """Výsledný transcript, jak ho po všech pushích vidí Agentis."""
+        return self.transcripts(session_id)[-1]
 
 
 def _stream() -> list[AgentEvent]:
@@ -106,7 +129,7 @@ def test_telemetry_full_run_creates_run_binds_session_and_pushes_logs() -> None:
     # uložená aktivita nese prompt i text agenta ve správném tvaru
     last_log = [c for c in client.calls if c["method"] == "session.store_activity_log"][-1]["params"]
     assert last_log["session_id"] == "ses_1"
-    roles = [m["info"]["role"] for m in last_log["messages"]]
+    roles = [m["info"]["role"] for m in client.transcript()]
     assert roles[0] == "user" and "assistant" in roles
 
 
@@ -129,7 +152,7 @@ def test_telemetry_records_per_turn_tokens_across_messages() -> None:
     )
     telemetry.finish()
 
-    messages = [c for c in client.calls if c["method"] == "session.store_activity_log"][-1]["params"]["messages"]
+    messages = client.transcript()
     assistant = [m for m in messages if m["info"]["role"] == "assistant"]
     # Každý turn = vlastní assistant zpráva s vlastními tokeny (žádná navíc z result).
     assert len(assistant) == 2
@@ -437,6 +460,49 @@ def test_telemetry_retries_completed_snapshot_after_transient_store_failure() ->
     assert len(completed_calls) == 2
 
 
+@pytest.mark.parametrize(
+    "tool, arguments, title, result",
+    [
+        ("read", {"path": "Makefile"}, "Makefile", {"status": "completed", "output": "install:", "title": "read"}),
+        ("shell", {"command": "false"}, "false", {"status": "error", "error": "exit 1"}),
+    ],
+)
+def test_opencode_v2_tool_use_reaches_agentis(tool, arguments, title, result) -> None:
+    # `opencode run --format json` v2 posílá až výsledek, bez předchozího `running`.
+    event = {
+        "type": "tool_use",
+        "sessionID": "ses_1",
+        "part": {
+            "type": "tool",
+            "partID": "prt_1",
+            "id": "call_1",
+            "tool": tool,
+            "state": {"input": arguments, **result},
+        },
+    }
+    client = FakeClient()
+    telemetry = AgentisTelemetry(task_id="task-1", prompt="x", adapter="opencode", run_id="run-1", client=client)
+    telemetry.start()
+    translate = _OpenCodeTranslator()
+    for native in OpenCodeRunner()._normalize(event):
+        for unified in translate(native):
+            if unified.type == "tool":
+                assert unified.data["title"] == title
+            telemetry.handle(unified)
+
+    parts = [p for m in client.transcript("ses_1") for p in m["parts"] if p["type"] == "tool"]
+    assert len(parts) == 1
+    part = parts[0]
+    assert (part["callID"], part["tool"]) == ("call_1", tool)
+    assert part["state"]["status"] == result["status"]
+    assert arguments.items() <= part["state"]["input"].items()
+    if result["status"] == "completed":
+        assert part["state"]["title"] == title
+        assert part["state"]["output"] == result["output"]
+    else:
+        assert part["state"]["error"] == result["error"]
+
+
 def test_telemetry_stores_completed_tool_without_running_event() -> None:
     client = FakeClient()
     telemetry = AgentisTelemetry(task_id="task-1", prompt="x", adapter="opencode", run_id="run-existing", client=client)
@@ -574,8 +640,7 @@ def _background_bash_run(*, notification_status: str | None) -> dict[str, Any]:
     telemetry.start()
 
     def tool_part() -> dict[str, Any]:
-        messages = [c for c in client.calls if c["method"] == "session.store_activity_log"][-1]["params"]["messages"]
-        return next(p for m in messages for p in m["parts"] if p.get("callID") == "toolu_bg")
+        return next(p for m in client.transcript() for p in m["parts"] if p.get("callID") == "toolu_bg")
 
     states: list[str] = []
     for line in lines:
@@ -635,13 +700,13 @@ def test_telemetry_marks_session_finished_only_when_agent_ends() -> None:
     ]:
         telemetry.handle(event)
 
-    snapshots = [c["params"]["messages"] for c in client.calls if c["method"] == "session.store_activity_log"]
+    snapshots = client.transcripts()
     assert snapshots
     assert not any(_is_session_finished(snapshot) for snapshot in snapshots)
 
     telemetry.finish()
 
-    final = next(c["params"]["messages"] for c in reversed(client.calls) if c["method"] == "session.store_activity_log")
+    final = client.transcript()
     assert _is_session_finished(final)
     # koncová značka je jen na poslední zprávě, mezikroky dál hlásí pokračování
     assert [m["info"].get("finish") for m in final if m["info"]["role"] == "assistant"] == [
@@ -649,3 +714,85 @@ def test_telemetry_marks_session_finished_only_when_agent_ends() -> None:
         "tool-calls",
         "stop",
     ]
+
+
+def _turn(index: int) -> list[AgentEvent]:
+    return [
+        AgentEvent("text", {"text": f"turn {index}"}),
+        AgentEvent("tool", {"id": f"t{index}", "name": "Read", "status": "running", "input": {"file_path": "/a"}}),
+        AgentEvent("tool", {"id": f"t{index}", "status": "completed", "output": "data"}),
+        AgentEvent("step", {"usage": {"input_tokens": 1, "output_tokens": 1}}),
+    ]
+
+
+def test_telemetry_pushes_only_changed_messages() -> None:
+    # Dřív šel s každým eventem celý transcript (O(n²) dat i zápisů v Agentisu).
+    client = FakeClient()
+    telemetry = AgentisTelemetry(task_id="task-1", prompt="x", adapter="claude", run_id="run-1", client=client)
+    telemetry.start()
+    telemetry.handle(AgentEvent("session", {"session_id": "ses_1"}))
+    for index in range(5):
+        for event in _turn(index):
+            telemetry.handle(event)
+    telemetry.finish()
+
+    pushes = [c["params"]["messages"] for c in client.calls if c["method"] == "session.store_activity_log"]
+    # uživatelský prompt jde jen jednou, hotové turny se už znovu neposílají
+    assert sum(1 for push in pushes for m in push if m["info"]["role"] == "user") == 1
+    assert max(len(push) for push in pushes) <= 2
+    # a přesto se v Agentisu poskládá celý transcript
+    final = client.transcript()
+    assert [m["info"]["role"] for m in final] == ["user"] + ["assistant"] * 5
+    tools = [p for m in final for p in m["parts"] if p.get("type") == "tool"]
+    assert [p["state"]["status"] for p in tools] == ["completed"] * 5
+
+
+def test_telemetry_resends_earlier_message_when_its_tool_finishes_later() -> None:
+    client = FakeClient()
+    telemetry = AgentisTelemetry(task_id="task-1", prompt="x", adapter="claude", run_id="run-1", client=client)
+    telemetry.start()
+    telemetry.handle(AgentEvent("session", {"session_id": "ses_1"}))
+    telemetry.handle(
+        AgentEvent("tool", {"id": "t1", "name": "Bash", "status": "running", "input": {}, "message_id": "m1"})
+    )
+    telemetry.handle(AgentEvent("text", {"text": "mezitím", "message_id": "m2"}))
+    telemetry.handle(AgentEvent("tool", {"id": "t1", "status": "completed", "output": "ok"}))
+
+    last_push = [c for c in client.calls if c["method"] == "session.store_activity_log"][-1]["params"]["messages"]
+    assert [p["state"]["status"] for m in last_push for p in m["parts"] if p.get("type") == "tool"] == ["completed"]
+    telemetry.finish()
+
+
+def test_telemetry_push_interval_coalesces_event_bursts() -> None:
+    client = FakeClient()
+    telemetry = AgentisTelemetry(
+        task_id="task-1", prompt="x", adapter="opencode", run_id="run-1", client=client, push_interval=30.0
+    )
+    telemetry.start()
+    telemetry.handle(AgentEvent("session", {"session_id": "ses_1"}))
+    for _ in range(200):
+        telemetry.handle(AgentEvent("text", {"text": "slovo "}))
+    telemetry.finish()
+
+    # nejvýš úvodní push z vlákna + závěrečný flush, ne 200 požadavků
+    assert client.methods().count("session.store_activity_log") <= 2
+    text = [p["text"] for m in client.transcript() for p in m["parts"] if m["info"]["role"] == "assistant"]
+    assert text[0] == "slovo " * 200
+
+
+def test_telemetry_push_interval_sends_first_change_without_waiting() -> None:
+    import time
+
+    client = FakeClient()
+    telemetry = AgentisTelemetry(
+        task_id="task-1", prompt="x", adapter="claude", run_id="run-1", client=client, push_interval=30.0
+    )
+    telemetry.start()
+    telemetry.handle(AgentEvent("session", {"session_id": "ses_1"}))
+    telemetry.handle(AgentEvent("tool", {"id": "t1", "name": "Bash", "status": "running", "input": {}}))
+
+    deadline = time.monotonic() + 5.0
+    while "session.store_activity_log" not in client.methods() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert "session.store_activity_log" in client.methods()
+    telemetry.close()

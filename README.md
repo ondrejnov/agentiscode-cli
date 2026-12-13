@@ -38,7 +38,7 @@ sudo env PIPX_HOME=/opt/pipx PIPX_BIN_DIR=/usr/local/bin \
 /usr/local/bin/agentiscode --help
 ```
 
-The selected runtime executable must also be available in the target process's `PATH`: `opencode`, `claude`, or
+The selected runtime executable must also be available in the target process's `PATH`: `opencode` (v2), `claude`, or
 `claude-p`.
 
 For development, keep the Poetry-managed environment instead:
@@ -67,6 +67,9 @@ unix seconds, `rate_limit_type`), `stderr`, `error`, and exactly one final `resu
 was computed by the wrapper because the runtime did not emit one (crash, timeout); it is `is_error: true` whenever an
 `error` event preceded it.
 
+OpenCode v2 reports tool calls through `run --format json` only when they finish. In Agentis, each call appears
+with its input and result (`completed` or `error`) without a preceding `running` event.
+
 When a Claude run fails because the subscription limit is exhausted, the `result` carries `"rate_limited": true`,
 `rate_limit_resets_at` (ISO 8601 UTC) and `rate_limit_type`, and the command exits with code `4` (see
 [Usage Limits](#usage-limits)).
@@ -77,7 +80,7 @@ When a Claude run fails because the subscription limit is exhausted, the `result
 | --- | --- |
 | `-a`, `--adapter NAME` | Required runtime: `opencode`, `claude`, or `claude-p`; aliases include `oc`, `cloud`, `cc`, and `cp`. |
 | `-m`, `--model MODEL` | Model passed to the selected runtime. |
-| `-e`, `--effort VALUE` | Claude `--effort` or OpenCode `--variant`. |
+| `-e`, `--effort VALUE` | Claude `--effort`; for OpenCode appended to the model as `provider/model#variant` (requires `--model`). |
 | `--agent NAME` | Named agent or CLI mode. |
 | `--cwd PATH` | Working directory; defaults to the current directory. |
 | `--resume SESSION_ID` | Resume an existing coding-agent session. |
@@ -95,7 +98,7 @@ When a Claude run fails because the subscription limit is exhausted, the `result
 | `--primary-session BOOL` | Mark the first session as primary; defaults to `true`. |
 | `--session-title TITLE` | Title of the agent's session shown in Agentis (e.g. the name of a workflow subagent). |
 | `--parent-session-id SESSION_ID` | Session the agent's session belongs under in Agentis (e.g. the orchestrator that started it). |
-| `--agentis-api URL` | Agentis JSON-RPC endpoint; defaults to `AGENTIS_ENDPOINT`. |
+| `--agentis-api URL` | Agentis JSON-RPC endpoint; defaults to `AGENTIS_ENDPOINT`. Activity is sent as deltas (only messages changed since the last push), at most once per `$AGENTISCODE_PUSH_INTERVAL` seconds (default `1`; `0` = push every change immediately). |
 | `--agentis-timezone TZ` | Time zone of the Agentis server used for the rescheduled start after a usage limit; defaults to `AGENTIS_TIMEZONE`, then the local zone. |
 | `--agentis-token TOKEN` | User token; defaults to `AGENTIS_API_TOKEN`, then `AGENTIS_TOKEN`. |
 | `--agentis-service-token TOKEN` | Service callback token; defaults to `AGENTIS_SERVICE_TOKEN`. |

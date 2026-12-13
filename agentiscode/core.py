@@ -33,6 +33,7 @@ turnu* (ne kumulativní). Díky tomu lze tokeny sčítat napříč turny — fin
 
 ``tool`` event se vydává při startu nástroje (``status="running"``) a znovu při
 jeho dokončení (``status="completed"`` / ``"error"``); obě fáze sdílejí ``id``.
+OpenCode v2 přes ``run --format json`` posílá až dokončení nástroje.
 Bash přesunutý na pozadí vydá mezi nimi ještě ``running`` s ``output`` a
 ``background_task_id``; dokončení přijde až s koncem procesu na pozadí.
 
@@ -109,7 +110,7 @@ class AgentConfig:
     """Konfigurace jednoho běhu — společná pro oba adaptéry.
 
     ``effort`` je sjednocené reasoning úsilí: u Claude se mapuje na ``--effort``,
-    u OpenCode na ``--variant`` (provider-specific reasoning effort).
+    u OpenCode na variantu modelu ``provider/model#variant``.
     """
 
     adapter: str
@@ -158,9 +159,14 @@ def tool_title(name: Optional[str], raw_input: Any) -> str:
 
     nl = (name or "").lower().strip()
     if nl in ("read", "edit", "multiedit", "write", "notebookedit"):
-        path = raw_input.get("file_path") or raw_input.get("filePath") or raw_input.get("notebook_path")
+        path = (
+            raw_input.get("file_path")
+            or raw_input.get("filePath")
+            or raw_input.get("notebook_path")
+            or raw_input.get("path")
+        )
         return _truncate(path) if isinstance(path, str) and path else fallback
-    if nl == "bash":
+    if nl in ("bash", "shell"):
         desc = raw_input.get("description")
         cmd = raw_input.get("command")
         if isinstance(desc, str) and desc.strip():
@@ -350,18 +356,7 @@ class _ClaudeTranslator:
 
 
 class _OpenCodeTranslator:
-    """OpenCode ``run --format json`` eventy → jednotné :class:`AgentEvent`.
-
-    OpenCode posílá text/reasoning party jako *snapshoty* (každý event nese celý
-    dosavadní text té party), kdežto jednotný kontrakt chce *delty*. Sledujeme
-    proto délku už vydaného textu per part-id a vydáváme jen přírůstek. Tool
-    party přicházejí jako snapshoty stavu (running → completed/error); duplicitní
-    ``running`` snapshoty zahazujeme přes ``_tool_status``.
-    """
-
-    def __init__(self) -> None:
-        self._text_seen: Dict[str, int] = {}
-        self._tool_status: Dict[str, str] = {}
+    """OpenCode v2 ``run --format json`` posílá textové delty a výsledky nástrojů."""
 
     def __call__(self, event: OpenCodeEvent) -> List[AgentEvent]:
         t = event.type
@@ -373,13 +368,6 @@ class _OpenCodeTranslator:
                     {"adapter": OPENCODE, "session_id": d.get("session_id"), "provider": OPENCODE},
                 )
             ]
-        if t == "tool_before":
-            return self._tool_event(
-                call_id=d.get("callID"),
-                name=d.get("tool"),
-                status="running",
-                input_=d.get("input"),
-            )
         if t == "part":
             part = d.get("part")
             return self._on_part(part) if isinstance(part, dict) else []
@@ -392,26 +380,10 @@ class _OpenCodeTranslator:
     def _on_part(self, part: Dict[str, Any]) -> List[AgentEvent]:
         ptype = part.get("type")
         if ptype in ("text", "reasoning"):
-            delta = self._text_delta(part)
-            if not delta:
-                return []
-            return [AgentEvent("text" if ptype == "text" else "reasoning", {"text": delta})]
+            text = part.get("text")
+            return [AgentEvent(ptype, {"text": text})] if text else []
         if ptype == "tool":
-            state = part.get("state") or {}
-            extra: Dict[str, Any] = {}
-            if state.get("output") is not None:
-                extra["output"] = state.get("output")
-            if state.get("error") is not None:
-                extra["error"] = state.get("error")
-            if state.get("title"):
-                extra["title"] = state.get("title")
-            return self._tool_event(
-                call_id=part.get("callID"),
-                name=part.get("tool"),
-                status=state.get("status") or "running",
-                input_=state.get("input"),
-                extra=extra,
-            )
+            return self._tool_event(part)
         if ptype == "step-finish":
             # Per-turn usage — OpenCode posílá `step-finish` na každý turn, takže
             # tokeny lze sčítat (runner.last_usage drží jen poslední turn).
@@ -440,39 +412,26 @@ class _OpenCodeTranslator:
             )
         ]
 
-    def _text_delta(self, part: Dict[str, Any]) -> str:
-        part_id = part.get("id")
-        full = part.get("text") or ""
-        if not isinstance(part_id, str) or not part_id:
-            return full
-        seen = self._text_seen.get(part_id, 0)
-        self._text_seen[part_id] = len(full)
-        return full[seen:]
-
-    def _tool_event(
-        self,
-        *,
-        call_id: Any,
-        name: Any,
-        status: str,
-        input_: Any,
-        extra: Optional[Dict[str, Any]] = None,
-    ) -> List[AgentEvent]:
-        if not isinstance(call_id, str) or not call_id:
+    @staticmethod
+    def _tool_event(part: Dict[str, Any]) -> List[AgentEvent]:
+        # `id` identifikuje volání, `partID` samotnou část zprávy.
+        call_id = part.get("id")
+        name = part.get("tool")
+        state = part.get("state")
+        if not isinstance(call_id, str) or not call_id or not isinstance(name, str):
             return []
-        # Zahoď duplicitní snapshot stejného stavu (typicky opakovaný ``running``).
-        if self._tool_status.get(call_id) == status and not (extra and (extra.get("output") or extra.get("error"))):
+        if not isinstance(state, dict) or state.get("status") not in ("completed", "error"):
             return []
-        self._tool_status[call_id] = status
+        tool_input = state.get("input")
+        result_key = "output" if state["status"] == "completed" else "error"
         payload: Dict[str, Any] = {
             "id": call_id,
-            "name": name if isinstance(name, str) else None,
-            "status": status,
-            "input": input_,
-            "title": tool_title(name if isinstance(name, str) else None, input_),
+            "name": name,
+            "status": state["status"],
+            "input": tool_input,
+            "title": tool_title(name, tool_input),
+            result_key: state.get(result_key),
         }
-        if extra:
-            payload.update(extra)
         return [AgentEvent("tool", payload)]
 
 

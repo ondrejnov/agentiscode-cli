@@ -1,11 +1,12 @@
 """
-Async wrapper around the OpenCode (`opencode run --format json`, prompt on stdin).
+Async wrapper around OpenCode v2 (`opencode run --format json`, prompt on stdin).
 
 Spouští `opencode run` jako subprocess pro jedno zadání promptu (bez web REST
 API) a čte streamovaný `--format json` výstup po řádcích. Každý řádek je jeden
 JSON event ve tvaru::
 
     {"type": "text", "timestamp": 1779.., "sessionID": "ses_..", "part": {..}}
+    {"type": "tool_use", "sessionID": "ses_..", "part": {"type": "tool", "partID": "prt_..", "id": "call_..", ..}}
     {"type": "step_finish", "sessionID": "ses_..", "part": {"type": "step-finish", "tokens": {..}, "cost": 0.4}}
     {"type": "error", "sessionID": "ses_..", "error": {..}}
 
@@ -14,7 +15,6 @@ session-loop logikou jako Claude Code:
 
   - session_start: {session_id}              (jakmile je znám sessionID)
   - part: {part}                             (libovolný OpenCode message Part)
-  - tool_before: {callID, tool, input}       (tool.execute.before — nástroj začal běžet)
   - error: {message, error}
   - stderr: {line}
   - raw: {event}                             (nerozpoznaný řádek)
@@ -64,7 +64,9 @@ class OpenCodeRunConfig:
     cwd: Optional[str] = None
     model: Optional[str] = None
     agent: Optional[str] = None
-    variant: Optional[str] = None  # provider-specific reasoning effort
+    # Provider-specific reasoning effort. `opencode run` nemá `--variant`;
+    # varianta se připojuje k modelu ve tvaru ``provider/model#variant``.
+    variant: Optional[str] = None
     resume_session_id: Optional[str] = None
     dangerously_skip_permissions: bool = True
     extra_args: Sequence[str] = field(default_factory=list)
@@ -75,15 +77,16 @@ class OpenCodeRunConfig:
         args: List[str] = ["run"]
         args += ["--format", "json"]
         if self.dangerously_skip_permissions:
-            args.append("--dangerously-skip-permissions")
+            args.append("--auto")
         if self.resume_session_id:
             args += ["--session", self.resume_session_id]
-        if self.model:
-            args += ["--model", self.model]
+        model = self.model
+        if model and self.variant and "#" not in model:
+            model = f"{model}#{self.variant}"
+        if model:
+            args += ["--model", model]
         if self.agent:
             args += ["--agent", self.agent]
-        if self.variant:
-            args += ["--variant", self.variant]
         if self.extra_args:
             args += list(self.extra_args)
         return args
@@ -313,82 +316,28 @@ class OpenCodeRunner:
         if not isinstance(event, dict):
             return [OpenCodeEvent("raw", {"event": event})]
 
-        raw_properties = event.get("properties")
-        properties: Dict[str, Any] = raw_properties if isinstance(raw_properties, dict) else {}
-        part = event.get("part")
-        nested_part = False
-        if not isinstance(part, dict) and isinstance(properties.get("part"), dict):
-            part = properties["part"]
-            nested_part = True
-
-        session_id = event.get("sessionID") or event.get("session_id")
+        session_id = event.get("sessionID")
         if not isinstance(session_id, str) or not session_id:
-            session_id = properties.get("sessionID") or properties.get("session_id")
-        if (not isinstance(session_id, str) or not session_id) and isinstance(part, dict):
-            session_id = part.get("sessionID") or part.get("session_id")
-        if isinstance(session_id, str) and session_id and session_id != self.session_id:
+            session_id = None
+        elif session_id != self.session_id:
             self.session_id = session_id
-            out.append(OpenCodeEvent("session_start", {"session_id": session_id}, raw=event))
+            out.append(OpenCodeEvent("session_start", {"session_id": session_id}, raw=event, session_id=session_id))
 
-        etype = event.get("type")
-
-        if etype == "error":
-            error = event.get("error") or {}
-            message = self._error_message(error) or "OpenCode selhal"
-            self.last_error = error if isinstance(error, dict) else {"message": message}
-            out.append(OpenCodeEvent("error", {"message": message, "error": error}, raw=event))
-            return self._with_session_id(out, session_id)
-
-        if etype == "tool.execute.before":
-            # `tool.execute.before` nemá `part` ani `messageID` — nese jen callID,
-            # název nástroje a vstup. Předáme je dál jako samostatný event, ze
-            # kterého mapper složí běžící (status=running) tool part.
-            out.append(
-                OpenCodeEvent(
-                    "tool_before",
-                    {
-                        "callID": event.get("callID") or properties.get("callID"),
-                        "tool": event.get("tool") or properties.get("tool"),
-                        "input": event.get("input") if "input" in event else properties.get("input"),
-                    },
-                    raw=event,
-                )
-            )
-            return self._with_session_id(out, session_id)
-
-        if isinstance(part, dict):
-            # VS Code/OpenCode stream events include user and assistant parts under
-            # `properties.part`; only tool lifecycle and step-finish are safe to
-            # consume without tracking message roles.
-            if nested_part and part.get("type") not in {"tool", "step-finish"}:
-                return self._with_session_id(out or [OpenCodeEvent("raw", {"event": event}, raw=event)], session_id)
+        part = event.get("part")
+        if event.get("type") == "error":
+            error = event.get("error")
+            if not isinstance(error, dict):
+                error = {"message": str(error or "OpenCode selhal")}
+            message = error.get("message") or "OpenCode selhal"
+            self.last_error = error
+            out.append(OpenCodeEvent("error", {"message": message, "error": error}, raw=event, session_id=session_id))
+        elif isinstance(part, dict):
             if part.get("type") == "step-finish":
                 self._capture_usage(part)
-            out.append(OpenCodeEvent("part", {"part": part}, raw=event))
-            return self._with_session_id(out, session_id)
-
-        out.append(OpenCodeEvent("raw", {"event": event}, raw=event))
-        return self._with_session_id(out, session_id)
-
-    @staticmethod
-    def _with_session_id(events: List[OpenCodeEvent], session_id: Any) -> List[OpenCodeEvent]:
-        if isinstance(session_id, str) and session_id:
-            for event in events:
-                event.session_id = session_id
-        return events
-
-    @staticmethod
-    def _error_message(error: Any) -> str:
-        if isinstance(error, str):
-            return error
-        if isinstance(error, dict):
-            data = error.get("data")
-            if isinstance(data, dict) and isinstance(data.get("message"), str):
-                return data["message"]
-            for key in ("message", "name"):
-                if isinstance(error.get(key), str) and error[key]:
-                    return error[key]
-        return ""
+            out.append(OpenCodeEvent("part", {"part": part}, raw=event, session_id=session_id))
+        else:
+            out.append(OpenCodeEvent("raw", {"event": event}, raw=event, session_id=session_id))
+        return out
 
     def _capture_usage(self, part: Dict[str, Any]) -> None:
         tokens = part.get("tokens")
