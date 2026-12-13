@@ -70,6 +70,10 @@ was computed by the wrapper because the runtime did not emit one (crash, timeout
 OpenCode v2 reports tool calls through `run --format json` only when they finish. In Agentis, each call appears
 with its input and result (`completed` or `error`) without a preceding `running` event.
 
+If `opencode run` keeps waiting after the final step or reports `background_wait`, `agentiscode` checks the
+session outcome. Once OpenCode reports `idle` with `succeeded`, `agentiscode` saves the result and exits
+without waiting for background jobs. It stops only the local CLI client, leaving jobs on the shared server running.
+
 When a Claude run fails because the subscription limit is exhausted, the `result` carries `"rate_limited": true`,
 `rate_limit_resets_at` (ISO 8601 UTC) and `rate_limit_type`, and the command exits with code `4` (see
 [Usage Limits](#usage-limits)).

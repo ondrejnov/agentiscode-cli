@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import signal
 from typing import Any
+
+import pytest
 
 from agentiscode.runners.opencode import OpenCodeEvent, OpenCodeRunner, OpenCodeRunConfig
 
@@ -276,7 +279,7 @@ def test_stream_parses_json_lines(monkeypatch) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Čekání na úlohy na pozadí po selhaném turnu
+# Čekání na úlohy na pozadí
 # ---------------------------------------------------------------------------
 
 _LIMIT_ERROR = {"type": "provider.chatgpt-limit", "message": "ChatGPT usage limit reached."}
@@ -380,20 +383,19 @@ class _ApiProcess:
         return self._stdout, b""
 
 
-def _run_with_background_wait(monkeypatch, api_answers: list[list[dict[str, Any]]]) -> dict[str, Any]:
-    import signal as _signal
-
-    lines = [
-        json.dumps({"type": "step_finish", "sessionID": "ses_1", "part": {"type": "step-finish", "tokens": {}}}) + "\n",
-        json.dumps(
-            {
-                "type": "background_wait",
-                "sessionID": "ses_1",
-                "jobs": [{"id": "sh_1", "kind": "shell", "title": "npm run dev"}],
-            }
-        )
-        + "\n",
-    ]
+def _run_hanging(
+    monkeypatch,
+    api_answers: list[list[dict[str, Any]]],
+    *,
+    jobs: list[dict[str, Any]] | None = None,
+    background_wait: bool = True,
+) -> dict[str, Any]:
+    if jobs is None:
+        jobs = [{"id": "sh_1", "kind": "shell", "title": "npm run dev"}]
+    step = {"type": "step-finish", "tokens": {}, "reason": "stop" if not background_wait else "tool-calls"}
+    lines = [json.dumps({"type": "step_finish", "sessionID": "ses_1", "part": step}) + "\n"]
+    if background_wait:
+        lines.append(json.dumps({"type": "background_wait", "sessionID": "ses_1", "jobs": jobs}) + "\n")
     run_proc = _HangingProcess(lines)
     api_calls: list[str] = []
 
@@ -406,16 +408,17 @@ def _run_with_background_wait(monkeypatch, api_answers: list[list[dict[str, Any]
 
     def fake_signal_group(proc: Any, signum: int) -> None:
         proc.signals.append(signum)
-        if signum == _signal.SIGTERM:
+        if signum == signal.SIGTERM:
             proc.end(143)
 
     monkeypatch.setattr("agentiscode.runners.opencode.asyncio.create_subprocess_exec", fake_create_subprocess_exec)
     monkeypatch.setattr("agentiscode.runners.opencode.signal_group", fake_signal_group)
     monkeypatch.setattr("agentiscode.runners.opencode.kill_tree", lambda proc: None)
     monkeypatch.setattr("agentiscode.runners.opencode.BACKGROUND_CHECK_INTERVAL_SEC", 0.01)
+    monkeypatch.setattr("agentiscode.runners.opencode._FINAL_STEP_GRACE_SEC", 0.01)
 
     async def collect() -> tuple[list[OpenCodeEvent], OpenCodeRunner]:
-        client = OpenCodeRunner(config=OpenCodeRunConfig(command="opencode", extra_args=["--server", "http://oc:1"]))
+        client = OpenCodeRunner(extra_args=["--server", "http://oc:1"], timeout_sec=1)
         events = [event async for event in client.stream("Ahoj")]
         return events, client
 
@@ -424,34 +427,65 @@ def _run_with_background_wait(monkeypatch, api_answers: list[list[dict[str, Any]
 
 
 def test_stream_ends_run_waiting_on_background_jobs_after_failed_turn(monkeypatch) -> None:
-    import signal as _signal
-
     failed = [
         {"type": "idle", "outcome": "succeeded"},
         {"type": "idle", "outcome": "failed", "error": _LIMIT_ERROR},
         {"type": "assistant", "error": _LIMIT_ERROR},
     ]
-    result = _run_with_background_wait(monkeypatch, [failed])
+    result = _run_hanging(monkeypatch, [failed])
     events = result["events"]
 
     assert [e.type for e in events] == ["session_start", "part", "background_wait", "stderr", "error"]
     assert "npm run dev" in events[3].data["line"]
     assert events[4].data == {"message": "ChatGPT usage limit reached.", "error": _LIMIT_ERROR}
     assert result["client"].last_error == _LIMIT_ERROR
-    assert result["proc"].signals == [_signal.SIGTERM]
+    assert result["proc"].signals == [signal.SIGTERM]
     # Exit kód po SIGTERM už nepřidá druhou, obecnou chybu.
     assert sum(e.type == "error" for e in events) == 1
     assert result["api_calls"] == ["exec opencode api --server http://oc:1 GET /api/session/ses_1/message"]
 
 
-def test_stream_keeps_waiting_while_turn_succeeded_and_rechecks(monkeypatch) -> None:
-    succeeded = [{"type": "idle", "outcome": "succeeded"}, {"type": "assistant"}]
-    failed = [{"type": "idle", "outcome": "failed", "error": _LIMIT_ERROR}, {"type": "assistant"}]
+_FINISHED = [
+    {"type": "idle", "outcome": "succeeded"},
+    {
+        "type": "assistant",
+        "finish": "stop",
+        "content": [{"type": "text", "text": "Hotovo.", "native": {"phase": "final_answer"}}],
+    },
+]
 
-    result = _run_with_background_wait(monkeypatch, [succeeded, succeeded, failed])
 
-    assert len(result["api_calls"]) == 3
-    assert [e.type for e in result["events"]][-1] == "error"
+@pytest.mark.parametrize(
+    "jobs",
+    [
+        [],
+        [{"kind": "shell", "title": "runuser -u www-data -- node server/index.js"}],
+        [{"kind": "shell", "title": "npm run dev -- --port 5328"}],
+        [{"kind": "shell", "title": "npm run dev"}, {"kind": "subagent", "title": "Review"}],
+        [{"kind": "unknown"}],
+    ],
+)
+def test_succeeded_session_detaches_client_regardless_of_background_jobs(monkeypatch, jobs) -> None:
+    result = _run_hanging(monkeypatch, [_FINISHED], jobs=jobs)
+    assert [e.type for e in result["events"]] == ["session_start", "part", "background_wait"]
+    assert len(result["api_calls"]) == 1
+    assert result["proc"].signals == []  # SIGTERM by zrušil i práci na sdíleném serveru.
+    assert result["proc"].returncode == -9
+    assert result["client"].last_error is None
+
+
+def test_stream_finishes_after_stop_without_background_wait(monkeypatch) -> None:
+    result = _run_hanging(monkeypatch, [_FINISHED], background_wait=False)
+    assert [e.type for e in result["events"]] == ["session_start", "part"]
+    assert len(result["api_calls"]) == 1
+    assert result["proc"].returncode == -9
+
+
+def test_stream_rechecks_until_session_is_idle_and_succeeded(monkeypatch) -> None:
+    running = [_FINISHED[1], *_FINISHED]
+    result = _run_hanging(monkeypatch, [[], running, [{"type": "idle"}], [_FINISHED[0]]])
+    assert len(result["api_calls"]) == 4
+    assert not any(e.type == "error" for e in result["events"])
 
 
 def test_stream_timeout_kills_silent_process(monkeypatch) -> None:
