@@ -67,12 +67,20 @@ unix seconds, `rate_limit_type`), `stderr`, `error`, and exactly one final `resu
 was computed by the wrapper because the runtime did not emit one (crash, timeout); it is `is_error: true` whenever an
 `error` event preceded it.
 
+A `tool` event's `output` is plain text. Image and document blocks (base64 screenshots read through `Read`, PDFs) are
+replaced by a short placeholder such as `[image image/jpeg, 210 KB]`.
+
 OpenCode v2 reports tool calls through `run --format json` only when they finish. In Agentis, each call appears
 with its input and result (`completed` or `error`) without a preceding `running` event.
 
 If `opencode run` keeps waiting after the final step or reports `background_wait`, `agentiscode` checks the
 session outcome. Once OpenCode reports `idle` with `succeeded`, `agentiscode` saves the result and exits
 without waiting for background jobs. It stops only the local CLI client, leaving jobs on the shared server running.
+
+When Claude ends a turn while a background task (Monitor, background Bash, subagent) is still running, `agentiscode`
+keeps the run open. Claude starts another turn when the task reports, and only the last turn's `result` is emitted, with
+usage summed over all turns. Claude Code itself limits how long it waits; set `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`
+(milliseconds, `0` = no limit) to change that. `--timeout` still applies to the whole run.
 
 When a Claude run fails because the subscription limit is exhausted, the `result` carries `"rate_limited": true`,
 `rate_limit_resets_at` (ISO 8601 UTC) and `rate_limit_type`, and the command exits with code `4` (see
@@ -165,7 +173,8 @@ agentiscode --adapter opencode \
   < "$AGENTIS_PROMPT_FILE"
 ```
 
-Telemetry stores the session ID and activity stream in Agentis. When `--run-id` is supplied, `agentiscode` does not
+Telemetry stores the session ID and activity stream in Agentis. Each tool output or error sent there is cut to 32,000
+characters (the start and the end are kept). When `--run-id` is supplied, `agentiscode` does not
 finish that run; the workflow orchestrator remains responsible for applying outputs and completing the run.
 
 ## Runtime Image

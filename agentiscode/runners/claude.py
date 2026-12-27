@@ -36,8 +36,8 @@ from agentiscode.procutil import command_argv, kill_tree, spawn_kwargs
 from agentiscode.stream_reader import unbounded_line_reader as _unbounded_line_reader
 
 
-# Po terminálním `result` eventu necháme claude CLI doběhnout jen krátce; pokud
-# stdout neuzavře a sám neskončí, tvrdě ho ukončíme.
+# Po `result` eventu bez běžících úloh na pozadí necháme claude CLI doběhnout jen
+# krátce; pokud stdout neuzavře a sám neskončí, tvrdě ho ukončíme.
 _PROC_EXIT_GRACE_SEC = 10.0
 
 
@@ -217,6 +217,11 @@ class ClaudeCodeClient:
           - stderr: {line}
           - error: {message}
 
+        Claude pošle ``result`` na konci každého turnu. Když přitom ještě běží
+        úloha na pozadí (Monitor, Bash, subagent), CLI žije dál a po jejím
+        ohlášení samo spustí další turn. ``result`` proto držíme a vydáme jen
+        poslední, s usage sečteným přes všechny turny.
+
         ``on_proc_started`` je volitelný callback, který je zavolán hned po
         vytvoření subprocesu. Slouží k tomu, aby si ho volající mohl uložit
         a později ho v případě potřeby zabít (abort).
@@ -285,21 +290,30 @@ class ClaudeCodeClient:
             deadline = (asyncio.get_event_loop().time() + timeout) if timeout else None
             read_stdout_line = _unbounded_line_reader(proc.stdout)
 
+            # Výsledek ukončeného turnu, který čeká, jestli Claude nenaváže dalším.
+            pending_result: Optional[ClaudeEvent] = None
+            turn_results: List[ClaudeEvent] = []
+            background_tasks = False
+
             while True:
                 # Před každým readem odeslat to, co se případně nakupilo na stderru.
                 for ev in await _drain_stderr_nonblocking():
                     yield ev
 
-                read_coro = read_stdout_line()
-                if deadline is not None:
-                    remaining = deadline - asyncio.get_event_loop().time()
-                    if remaining <= 0:
-                        proc.kill()
-                        yield ClaudeEvent("error", {"message": f"timeout po {timeout}s"})
-                        return
-                    line_bytes = await asyncio.wait_for(read_coro, timeout=remaining)
-                else:
-                    line_bytes = await read_coro
+                remaining = None if deadline is None else deadline - asyncio.get_event_loop().time()
+                # Turn skončil a na pozadí nic neběží: čekáme už jen na konec procesu.
+                # Claude stdout někdy neuzavře, proto s limitem.
+                finishing = pending_result is not None and not background_tasks
+                if finishing:
+                    remaining = _PROC_EXIT_GRACE_SEC if remaining is None else min(remaining, _PROC_EXIT_GRACE_SEC)
+                try:
+                    line_bytes = await asyncio.wait_for(read_stdout_line(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    await self._terminate_proc(proc)
+                    if finishing:
+                        break
+                    yield ClaudeEvent("error", {"message": f"timeout po {timeout}s"})
+                    return
 
                 if not line_bytes:
                     break
@@ -315,16 +329,32 @@ class ClaudeCodeClient:
                     yield ClaudeEvent("raw", {"line": line})
                     continue
 
-                terminal = False
+                etype, subtype = event.get("type"), event.get("subtype")
+                if etype == "system" and subtype == "background_tasks_changed":
+                    background_tasks = bool(event.get("tasks"))
+                elif pending_result is not None and (
+                    etype in ("assistant", "user") or (etype == "system" and subtype == "init")
+                ):
+                    # Claude navázal dalším turnem; platit bude až jeho výsledek.
+                    pending_result = None
+                    self.last_result = None
+
                 for normalized in self._normalize(event):
-                    yield normalized
-                    # `result` je poslední event běhu. Po něm už nic
-                    # smysluplného nechodí; nečekáme na EOF stdoutu, protože
-                    # claude ho někdy neuzavře.
                     if normalized.type == "result":
-                        terminal = True
-                if terminal:
+                        turn_results.append(normalized)
+                        pending_result = normalized
+                    elif normalized.type == "session_start" and turn_results:
+                        # `init` se opakuje na začátku každého turnu.
+                        continue
+                    else:
+                        yield normalized
+                if pending_result is not None and pending_result.data.get("is_error"):
+                    # Po chybě (limit, max turns, …) na úlohy na pozadí nečekáme.
                     break
+
+            if pending_result is not None:
+                self._sum_turns(pending_result, turn_results)
+                yield pending_result
         finally:
             # Doběh stderru a procesu. Na ukončení procesu čekáme jen krátce;
             # když po `result` eventu nevyskočí sám, ukončíme ho, ať nezůstane
@@ -385,6 +415,17 @@ class ClaudeCodeClient:
             "cost_usd": self.last_cost_usd,
             "result": self.last_result,
         }
+
+    def _sum_turns(self, final: ClaudeEvent, turns: List[ClaudeEvent]) -> None:
+        """Sečte do posledního ``result`` údaje, které Claude hlásí za jednotlivé turny (cena je kumulativní)."""
+        if len(turns) < 2:
+            return
+        usages = [turn.data["usage"] for turn in turns]
+        self.last_usage = {key: sum(usage[key] or 0 for usage in usages) for key in usages[0]}
+        totals: Dict[str, Any] = {"usage": self.last_usage}
+        for key in ("num_turns", "duration_ms"):
+            totals[key] = sum(turn.data.get(key) or 0 for turn in turns)
+        final.data.update(totals)
 
     # -- normalizace -------------------------------------------------------
 

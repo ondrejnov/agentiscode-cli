@@ -44,6 +44,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Set
 
 from agentiscode.runners.claude import ClaudeEvent
+from agentiscode.tool_output import clip_tool_output, stringify_tool_output
 
 
 # ---------------------------------------------------------------------------
@@ -702,24 +703,5 @@ class ClaudeActivityMapper:
 
     @staticmethod
     def _stringify_tool_output(content: Any) -> str:
-        if content is None:
-            return ""
-        if isinstance(content, str):
-            return content
-        if isinstance(content, list):
-            chunks: List[str] = []
-            for item in content:
-                if isinstance(item, dict):
-                    if item.get("type") == "text" and isinstance(item.get("text"), str):
-                        chunks.append(item["text"])
-                    elif "text" in item and isinstance(item["text"], str):
-                        chunks.append(item["text"])
-                    else:
-                        chunks.append(str(item))
-                else:
-                    chunks.append(str(item))
-            return "\n".join(chunks)
-        if isinstance(content, dict):
-            if isinstance(content.get("text"), str):
-                return content["text"]
-        return str(content)
+        # Do Agentisu jen text bez base64 obrázků a nejvýš MAX_TELEMETRY_TOOL_OUTPUT znaků.
+        return clip_tool_output(stringify_tool_output(content))

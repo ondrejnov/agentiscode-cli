@@ -287,3 +287,101 @@ def test_stream_stops_and_kills_when_process_hangs_after_result(monkeypatch) -> 
 
     assert "result" in types
     assert proc.killed.is_set()
+
+
+class _OpenStdout(_FakeStream):
+    """stdout, který po vydání všech řádků zůstane otevřený."""
+
+    async def read(self, n: int = -1) -> bytes:
+        if self._buffer:
+            return await super().read(n)
+        await asyncio.Event().wait()
+        return b""  # pragma: no cover
+
+
+def _turn(text: str, **result: Any) -> list[dict[str, Any]]:
+    return [
+        {"type": "system", "subtype": "init", "session_id": "s1", "model": "m"},
+        {"type": "assistant", "session_id": "s1", "message": {"id": text, "content": [{"type": "text", "text": text}]}},
+        {
+            "type": "result",
+            "session_id": "s1",
+            "result": text,
+            "num_turns": 1,
+            "usage": {"input_tokens": 2, "output_tokens": 5},
+            **result,
+        },
+    ]
+
+
+def _tasks(*ids: str) -> dict[str, Any]:
+    return {"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": i} for i in ids]}
+
+
+def _collect(monkeypatch, events: list[dict[str, Any]], *, returncode: int | None = 0, timeout_sec: float = 0.0):
+    lines = [json.dumps(event) + "\n" for event in events]
+    if returncode is None:
+        proc: Any = _HangingProcess("")
+        proc.stdout = _OpenStdout(lines)
+    else:
+        proc = _FakeProcess(lines, [], returncode)
+    monkeypatch.setattr("agentiscode.runners.claude._PROC_EXIT_GRACE_SEC", 0.05)
+    monkeypatch.setattr("agentiscode.runners.claude.os.getpgid", _raise_process_lookup)
+
+    async def fake_exec(*args: Any, **kwargs: Any) -> Any:
+        return proc
+
+    monkeypatch.setattr("agentiscode.runners.claude.asyncio.create_subprocess_exec", fake_exec)
+    client = ClaudeCodeClient(config=ClaudeRunConfig(command="/usr/bin/claude", timeout_sec=timeout_sec))
+
+    async def run() -> list[Any]:
+        return [event async for event in client.stream("Ahoj")]
+
+    return client, asyncio.run(asyncio.wait_for(run(), timeout=5.0))
+
+
+def test_stream_waits_for_background_task_and_returns_last_result(monkeypatch) -> None:
+    client, events = _collect(
+        monkeypatch,
+        [_tasks("t1"), *_turn("Čekám", total_cost_usd=0.1), _tasks(), *_turn("Hotovo", total_cost_usd=0.3)],
+    )
+
+    assert [e.type for e in events].count("session_start") == 1
+    assert [e.data["text"] for e in events if e.type == "text"] == ["Čekám", "Hotovo"]
+    results = [e.data for e in events if e.type == "result"]
+    assert len(results) == 1
+    assert results[0]["summary"] == "Hotovo"
+    assert results[0]["cost_usd"] == 0.3
+    assert results[0]["num_turns"] == 2
+    assert results[0]["usage"]["output_tokens"] == 10
+    assert client.last_usage == results[0]["usage"]
+
+
+def test_stream_does_not_cut_off_waiting_after_exit_grace(monkeypatch) -> None:
+    # Úloha na pozadí běží déle než _PROC_EXIT_GRACE_SEC → ukončí to až --timeout.
+    _, events = _collect(monkeypatch, [_tasks("t1"), *_turn("Čekám")], returncode=None, timeout_sec=0.3)
+
+    assert events[-1].type == "error"
+    assert "timeout" in events[-1].data["message"]
+    assert all(e.type != "result" for e in events)
+
+
+def test_stream_returns_result_when_claude_stops_waiting(monkeypatch) -> None:
+    _, events = _collect(monkeypatch, [_tasks("t1"), *_turn("Čekám")])
+
+    assert [e.data["summary"] for e in events if e.type == "result"] == ["Čekám"]
+
+
+def test_stream_does_not_wait_for_background_task_after_error(monkeypatch) -> None:
+    _, events = _collect(monkeypatch, [_tasks("t1"), *_turn("limit", is_error=True)], returncode=None)
+
+    assert events[-1].type == "result"
+    assert events[-1].data["is_error"] is True
+
+
+def test_stream_reports_crash_in_follow_up_turn(monkeypatch) -> None:
+    follow_up = _turn("Pokračuji")[:-1]
+    _, events = _collect(monkeypatch, [_tasks("t1"), *_turn("Čekám"), _tasks(), *follow_up], returncode=1)
+
+    assert all(e.type != "result" for e in events)
+    assert events[-1].type == "error"

@@ -53,6 +53,7 @@ import signal
 from agentiscode.rate_limit import RateLimitTracker, parse_resets_at, rate_limit_info_payload
 from agentiscode.runners.claude import ClaudeCodeClient, ClaudeEvent, ClaudeRunConfig
 from agentiscode.runners.opencode import OpenCodeEvent, OpenCodeRunConfig, OpenCodeRunner
+from agentiscode.tool_output import stringify_tool_output
 
 
 # ---------------------------------------------------------------------------
@@ -436,22 +437,8 @@ class _OpenCodeTranslator:
 
 
 def _stringify(content: Any) -> str:
-    """Sjednotí různé tvary tool výstupu Claude (str / list bloků / dict) na text."""
-    if content is None:
-        return ""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        chunks: List[str] = []
-        for item in content:
-            if isinstance(item, dict) and isinstance(item.get("text"), str):
-                chunks.append(item["text"])
-            else:
-                chunks.append(str(item))
-        return "\n".join(chunks)
-    if isinstance(content, dict) and isinstance(content.get("text"), str):
-        return content["text"]
-    return str(content)
+    """Sjednotí různé tvary tool výstupu Claude (str / list bloků / dict) na text; obrázky nahradí zástupcem."""
+    return stringify_tool_output(content)
 
 
 # ---------------------------------------------------------------------------
