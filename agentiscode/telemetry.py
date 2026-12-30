@@ -249,6 +249,7 @@ class AgentisTelemetry:
                     prompt=self._prompt if is_primary else "",
                     mode=self._mode,
                     agent=self.adapter,
+                    provider_id=event.data.get("provider") or "anthropic",
                     cwd=self._cwd,
                     session_id_hint=event_session_id,
                 )
@@ -258,6 +259,11 @@ class AgentisTelemetry:
             self._sessions[event_session_id] = state
             if is_primary:
                 self.session_id = event_session_id
+
+        # Codex může skončit chybou ještě před thread.started (např. při načítání konfigurace).
+        is_primary_event = event_session_id == self.session_id
+        if is_primary_event and (event.type == "error" or (event.type == "result" and event.data.get("is_error"))):
+            self._is_error = True
 
         if state is None:
             return
@@ -270,12 +276,7 @@ class AgentisTelemetry:
                 primary=self.primary_session if event_session_id == self.session_id else False,
             )
 
-        is_primary_event = event_session_id == self.session_id
-        if is_primary_event and (event.type == "error" or (event.type == "result" and event.data.get("is_error"))):
-            print(str(event))
-            self._is_error = True
-
-        if is_primary_event and event.type == "text":
+        if is_primary_event and event.type == "text" and event.data.get("phase") != "commentary":
             text = event.data.get("text")
             if isinstance(text, str) and text:
                 if not self._final_text_open:

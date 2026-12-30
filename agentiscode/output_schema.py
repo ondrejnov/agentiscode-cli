@@ -1,10 +1,11 @@
 """Strukturovaný výstup agenta vynucený JSON Schematem (``--output-schema``).
 
 Claude Code umí schema nativně (``--json-schema``) a vrátí výsledek jako
-``structured_output`` ve finálním ``result`` eventu. OpenCode nativní podporu
+``structured_output`` ve finálním ``result`` eventu. Codex dostane soubor se
+schématem přes ``--output-schema`` a vrátí JSON v textu. OpenCode nativní podporu
 nemá, proto se mu schema přidá na konec promptu a odpověď se parsuje z textu.
 
-U obou runtimů se výsledek po doběhnutí ještě validuje lokálně — runtime nemusí
+U všech runtimů se výsledek po doběhnutí ještě validuje lokálně — runtime nemusí
 vynutit všechna klíčová slova schématu. Když validace neprojde, CLI agenta
 navede zpět přes ``--resume`` se seznamem chyb (viz :meth:`OutputSchema.repair_prompt`).
 """
@@ -20,7 +21,7 @@ from typing import Any, Mapping, Optional
 from jsonschema import exceptions as jsonschema_exceptions
 from jsonschema import validators
 
-from agentiscode.core import OPENCODE
+from agentiscode.core import CODEX, OPENCODE
 
 #: Kolik chyb validace se nejvýš pošle agentovi / vypíše do logu.
 MAX_REPORTED_ERRORS = 20
@@ -39,6 +40,7 @@ class OutputSchema:
     schema: dict[str, Any]
     #: Kolikrát smí CLI agenta požádat o opravu nevalidní odpovědi.
     retries: int = 2
+    source_path: Path | None = None
 
     def __post_init__(self) -> None:
         validator_cls = validators.validator_for(self.schema)
@@ -58,12 +60,12 @@ class OutputSchema:
             raise OutputSchemaError(f"schema {path} není validní JSON: {exc}") from exc
         if not isinstance(schema, dict):
             raise OutputSchemaError(f"schema {path} musí být JSON objekt")
-        return cls(schema=schema, retries=retries)
+        return cls(schema=schema, retries=retries, source_path=Path(path).absolute())
 
     # -- napojení na runtime -------------------------------------------------
 
     def runtime_args(self, adapter: str) -> list[str]:
-        """Argumenty runtime CLI; Claude dostane schema nativně.
+        """Argumenty runtime CLI; Claude dostane JSON, Codex cestu nezávislou na ``--cwd``.
 
         Claude Code validuje ``--json-schema`` přes ajv s výchozím draftem a meta-schema
         jiných draftů (např. 2020-12) nezná, proto se mu ``$schema`` nepředává —
@@ -71,6 +73,10 @@ class OutputSchema:
         """
         if adapter == OPENCODE:
             return []
+        if adapter == CODEX:
+            if self.source_path is None:
+                raise OutputSchemaError("Codex vyžaduje soubor se schématem.")
+            return ["--output-schema", str(self.source_path)]
         runtime_schema = {key: value for key, value in self.schema.items() if key != "$schema"}
         return ["--json-schema", json.dumps(runtime_schema, ensure_ascii=False, separators=(",", ":"))]
 

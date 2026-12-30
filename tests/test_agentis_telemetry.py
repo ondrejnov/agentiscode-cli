@@ -375,16 +375,34 @@ def test_telemetry_final_comment_uses_only_last_text_message() -> None:
     assert client.params_for("task.add_agent_comment")["body"] == "Finalni odpoved."
 
 
-def test_telemetry_marks_failed_run_on_error_result() -> None:
+def test_codex_telemetry_uses_session_provider_and_only_posts_final_answer() -> None:
+    client = FakeClient()
+    telemetry = AgentisTelemetry(
+        task_id="task-1", prompt="x", adapter="codex", run_id="run-1", client=client, last_message_to_comment=True
+    )
+    telemetry.start()
+    telemetry.handle(AgentEvent("session", {"session_id": "thread-1", "provider": "openai", "model": "gpt-5"}))
+    telemetry.handle(AgentEvent("text", {"phase": "commentary", "text": "Pracuji…"}))
+    telemetry.handle(AgentEvent("text", {"phase": "final_answer", "text": "Hotovo."}))
+    telemetry.handle(AgentEvent("step", {"usage": {"input_tokens": 10}}))
+    telemetry.finish()
+    assert client.transcript()[-1]["info"]["providerID"] == "openai"
+    assert client.params_for("task.add_agent_comment")["body"] == "Hotovo."
+
+
+@pytest.mark.parametrize("with_session", [True, False])
+def test_telemetry_marks_failed_run_on_error_result(with_session, capsys) -> None:
     client = FakeClient(results={"task.start_run": {"item": {"id": "run-err"}}})
     telemetry = AgentisTelemetry(task_id="task-1", prompt="x", adapter="opencode", client=client)
     telemetry.start()
-    telemetry.handle(AgentEvent("session", {"session_id": "ses_2"}))
+    if with_session:
+        telemetry.handle(AgentEvent("session", {"session_id": "ses_2"}))
     telemetry.handle(AgentEvent("result", {"is_error": True}))
     telemetry.finish()
 
     finish = next(c["params"] for c in reversed(client.calls) if c["method"] == "run.adapter_event")
     assert finish["status"] == "failed"
+    assert not capsys.readouterr().out
 
 
 def test_telemetry_disables_itself_when_run_id_missing() -> None:

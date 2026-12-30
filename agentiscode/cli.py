@@ -1,12 +1,13 @@
-"""``agentiscode`` — commandline wrapper nad OpenCode a Claude Code.
+"""``agentiscode`` — commandline wrapper nad OpenCode, Codexem a Claude Code.
 
-Jeden vstupní bod, který podle ``--adapter`` spustí buď ``opencode run`` nebo
+Jeden vstupní bod, který podle ``--adapter`` spustí ``opencode run``, ``codex exec`` nebo
 ``claude``, nakonfiguruje je z ``--model`` / ``--effort`` a sjednotí jejich
 výstup (viz :mod:`agentiscode.core`).
 
 Použití::
 
     agentiscode --adapter opencode --model openai/gpt-5 --effort high "udelej X"
+    agentiscode --adapter codex --effort high "udelej X"
     agentiscode --adapter cloud --model claude-opus-4-8 "udelej X"
     echo "dlouhy prompt" | agentiscode --adapter claude --json
 
@@ -112,6 +113,8 @@ class TextRenderer:
         if not text:
             return
         sys.stdout.write(text)
+        if data.get("phase") == "commentary":
+            sys.stdout.write("\n")
         sys.stdout.flush()
         self._wrote_text = True
 
@@ -209,7 +212,7 @@ class OutputRecorder:
         self._final_discarded = True
 
     def handle(self, event: AgentEvent) -> None:
-        if event.type == "text":
+        if event.type == "text" and event.data.get("phase") != "commentary":
             text = event.data.get("text")
             if isinstance(text, str) and text:
                 if not self._final_open:
@@ -248,18 +251,18 @@ class OutputRecorder:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agentiscode",
-        description="Sjednocený commandline wrapper nad OpenCode a Claude Code.",
+        description="Sjednocený commandline wrapper nad OpenCode, Codexem a Claude Code.",
     )
     parser.add_argument(
         "--adapter",
         "-a",
         required=True,
         metavar="NAME",
-        help="Agent runtime: opencode | claude | claude-p (aliasy: cloud, claudecode, oc, cp).",
+        help="Agent runtime: opencode | codex | claude | claude-p (aliasy: cloud, claudecode, oc, cp).",
     )
     parser.add_argument("--model", "-m", help="Model předaný agentovi.")
-    parser.add_argument("--effort", "-e", help="Reasoning effort (Claude: --effort, OpenCode: model#variant).")
-    parser.add_argument("--agent", help="Pojmenovaný agent / mode CLI.")
+    parser.add_argument("--effort", "-e", help="Reasoning effort (Claude a Codex: --effort, OpenCode: model#variant).")
+    parser.add_argument("--agent", help="Pojmenovaný agent / mode CLI (u Codexu pouze pro telemetrii).")
     parser.add_argument("--cwd", help="Pracovní adresář (default: aktuální).")
     parser.add_argument("--resume", metavar="SESSION_ID", help="Naváže na existující session.")
     parser.add_argument("--timeout", type=float, default=0.0, help="Časový limit běhu v sekundách (0 = bez limitu).")
@@ -345,7 +348,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-schema",
         metavar="PATH",
-        help="JSON Schema finální odpovědi. Claude ho dostane nativně (--json-schema), OpenCode v promptu; "
+        help="JSON Schema finální odpovědi. Claude a Codex ho dostanou nativně, OpenCode v promptu; "
         "odpověď se validuje a při chybě se agent přes --resume požádá o opravu. --final-output pak obsahuje "
         f"zvalidovaný JSON; když oprava nepomůže, skončí kódem {EXIT_SCHEMA_INVALID}.",
     )
@@ -510,7 +513,10 @@ async def _run(
                     telemetry.handle(event)
             if result.get("rate_limited"):
                 exit_code = EXIT_RATE_LIMITED
-            if schema is None or recorder is None or exit_code:
+            if schema is None or recorder is None:
+                break
+            if exit_code:
+                recorder.discard_final()
                 break
 
             value, errors = schema.extract(result, recorder.final_text())
@@ -600,7 +606,7 @@ def run(argv: Optional[Sequence[str]] = None) -> int:
     args = _parser().parse_args(cli_args)
 
     try:
-        normalize_adapter(args.adapter)
+        adapter = normalize_adapter(args.adapter)
     except ValueError as exc:
         _parser().error(str(exc))
 
@@ -619,7 +625,6 @@ def run(argv: Optional[Sequence[str]] = None) -> int:
             schema = OutputSchema.load(args.output_schema, retries=args.schema_retries)
         except OutputSchemaError as exc:
             _parser().error(str(exc))
-        adapter = normalize_adapter(args.adapter)
         extra_args += schema.runtime_args(adapter)
         prompt += schema.prompt_suffix(adapter)
     if not args.resume:
@@ -659,7 +664,7 @@ def run(argv: Optional[Sequence[str]] = None) -> int:
         telemetry = AgentisTelemetry(
             task_id=args.task_id,
             prompt=prompt,
-            adapter=normalize_adapter(args.adapter),
+            adapter=adapter,
             mode=args.agent or "build",
             cwd=cwd,
             run_id=args.run_id,

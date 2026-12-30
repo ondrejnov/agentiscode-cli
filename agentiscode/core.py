@@ -1,12 +1,12 @@
-"""Sjednocená abstrakce nad CLI agenty OpenCode a Claude Code (``agentiscode``).
+"""Sjednocená abstrakce nad CLI agenty OpenCode, Codex a Claude Code (``agentiscode``).
 
-Oba agenti už mají vlastní tenký async wrapper na svoje CLI:
+Každý agent má vlastní tenký async wrapper na svoje CLI:
 
   - :class:`agentiscode.runners.opencode.OpenCodeRunner` — ``opencode run --format json``
+  - :class:`agentiscode.runners.codex.CodexRunner` — ``codex exec --json``
   - :class:`agentiscode.runners.claude.ClaudeCodeClient` — ``claude --print --output-format stream-json``
 
-Každý z nich streamuje *svoje* normalizované eventy (``OpenCodeEvent`` /
-``ClaudeEvent``), které se ale tvarem liší. Tenhle modul nad ně přidává jednu
+Každý z nich streamuje *svoje* eventy, které se tvarem liší. Tenhle modul nad ně přidává jednu
 společnou vrstvu: :class:`AgentWrapper` vybere podle ``--adapter`` ten správný
 runner, nakonfiguruje ho z ``--model`` / ``--effort`` a jeho výstup přemapuje na
 jednotný proud :class:`AgentEvent`.
@@ -27,9 +27,8 @@ Jednotný event slovník (``AgentEvent.type``):
 event patří — díky němu lze ``text``/``reasoning``/``tool`` složit do jedné
 zprávy a ``step`` (usage) započítat jen jednou per zpráva.
 
-``step`` se vydává po každém dokončeném assistant turnu a nese usage *jen toho
-turnu* (ne kumulativní). Díky tomu lze tokeny sčítat napříč turny — finální
-``result`` u některých adaptérů (OpenCode) nese jen poslední turn / kontext.
+``step`` se vydává po každém dokončeném assistant turnu. OpenCode a Claude
+hlásí usage daného turnu, ``codex exec resume`` součet za celou session.
 
 ``tool`` event se vydává při startu nástroje (``status="running"``) a znovu při
 jeho dokončení (``status="completed"`` / ``"error"``); obě fáze sdílejí ``id``.
@@ -52,6 +51,7 @@ import signal
 
 from agentiscode.rate_limit import RateLimitTracker, parse_resets_at, rate_limit_info_payload
 from agentiscode.runners.claude import ClaudeCodeClient, ClaudeEvent, ClaudeRunConfig
+from agentiscode.runners.codex import CodexEvent, CodexRunConfig, CodexRunner
 from agentiscode.runners.opencode import OpenCodeEvent, OpenCodeRunConfig, OpenCodeRunner
 from agentiscode.tool_output import stringify_tool_output
 
@@ -61,6 +61,7 @@ from agentiscode.tool_output import stringify_tool_output
 # ---------------------------------------------------------------------------
 
 OPENCODE = "opencode"
+CODEX = "codex"
 CLAUDE = "claude"
 #: Claude Code v "print" režimu — sdílí runner/translator s ``claude``, jen volá
 #: binárku ``claude-p`` (viz :meth:`ClaudeRunConfig.build_args`).
@@ -70,6 +71,7 @@ CLAUDE_P = "claude-p"
 ADAPTER_ALIASES: Dict[str, str] = {
     "opencode": OPENCODE,
     "oc": OPENCODE,
+    "codex": CODEX,
     "claude": CLAUDE,
     "claudecode": CLAUDE,
     "claude-code": CLAUDE,
@@ -82,7 +84,7 @@ ADAPTER_ALIASES: Dict[str, str] = {
 
 
 def normalize_adapter(name: str) -> str:
-    """Přeloží zadaný název adaptéru na kanonický (``opencode`` / ``claude`` / ``claude-p``)."""
+    """Přeloží zadaný název adaptéru na kanonický."""
     key = (name or "").strip().lower()
     if key not in ADAPTER_ALIASES:
         choices = ", ".join(sorted(set(ADAPTER_ALIASES)))
@@ -108,9 +110,9 @@ class AgentEvent:
 
 @dataclass
 class AgentConfig:
-    """Konfigurace jednoho běhu — společná pro oba adaptéry.
+    """Konfigurace jednoho běhu — společná pro všechny adaptéry.
 
-    ``effort`` je sjednocené reasoning úsilí: u Claude se mapuje na ``--effort``,
+    ``effort`` je sjednocené reasoning úsilí: u Claude a Codexu se mapuje na ``--effort``,
     u OpenCode na variantu modelu ``provider/model#variant``.
     """
 
@@ -437,6 +439,98 @@ class _OpenCodeTranslator:
         return [AgentEvent("tool", payload)]
 
 
+class _CodexTranslator:
+    """Codex posílá celé položky, nikoliv delty. Text vydáme až při dokončení."""
+
+    def __init__(self, config: AgentConfig) -> None:
+        self._config = config
+
+    def __call__(self, event: CodexEvent) -> List[AgentEvent]:
+        data = event.data
+        if event.type == "thread.started":
+            session = {
+                "adapter": CODEX,
+                "session_id": event.session_id,
+                "provider": "openai",
+                "model": self._config.model,
+                "cwd": self._config.cwd,
+            }
+            return [AgentEvent("session", session)]
+        if event.type == "turn.completed":
+            return [AgentEvent("step", {"usage": data["usage"], "cost_usd": None})]
+        if event.type == "error":
+            return [AgentEvent("error", {"message": data["message"]})]
+        if event.type == "stderr":
+            return [AgentEvent("stderr", {"line": data.get("line")})]
+        item = data.get("item")
+        if event.type not in ("item.started", "item.completed") or not isinstance(item, dict):
+            return []
+        completed = event.type == "item.completed"
+        kind = item.get("type")
+        if kind in ("agent_message", "reasoning"):
+            text = item.get("text")
+            if not completed or not isinstance(text, str) or not text:
+                return []
+            payload = _with_msg_id({"text": text}, item.get("id"))
+            if item.get("phase"):
+                payload["phase"] = item["phase"]
+            return [AgentEvent("text" if kind == "agent_message" else "reasoning", payload)]
+        if kind == "error" and completed:
+            # Chyba jednotlivé položky není selháním turnu.
+            return [AgentEvent("stderr", {"line": str(item.get("message") or "")})]
+        return self._tool_event(item, completed)
+
+    @staticmethod
+    def _tool_event(item: Dict[str, Any], completed: bool) -> List[AgentEvent]:
+        call_id = item.get("id")
+        if not isinstance(call_id, str) or not call_id:
+            return []
+        kind = item.get("type")
+        output = None
+        failed = item.get("status") in ("failed", "error", "declined")
+        if kind == "command_execution":
+            name, args = "shell", {"command": item.get("command")}
+            output = item.get("aggregated_output")
+            failed = failed or item.get("exit_code") not in (0, None)
+        elif kind == "file_change":
+            changes = item.get("changes") or []
+            args = {"changes": changes}
+            if isinstance(changes, list) and changes and isinstance(changes[0], dict):
+                args["path"] = changes[0].get("path")
+            name = "edit"
+            output = changes
+        elif kind == "mcp_tool_call":
+            name = f"mcp__{item.get('server')}__{item.get('tool')}"
+            args = item.get("arguments") or {}
+            output = item.get("result")
+            if isinstance(output, dict):
+                output = output.get("content") or output.get("structured_content")
+            failed = failed or bool(item.get("error"))
+        elif kind == "tool_call":
+            name, args = item.get("tool") or "tool", item.get("arguments") or {}
+            output = item.get("result")
+        elif kind == "web_search":
+            name, args = "websearch", {"query": item.get("query")}
+        elif kind == "collab_tool_call":
+            name, args = "task", {"description": item.get("tool"), "prompt": item.get("prompt")}
+            output = item.get("agents_states")
+        elif kind == "todo_list":
+            name, args = "todowrite", {"todos": item.get("items")}
+        else:
+            return []
+
+        payload = {"id": call_id, "name": name, "input": args, "title": tool_title(name, args), "status": "running"}
+        if completed:
+            if failed:
+                error = item.get("error")
+                if isinstance(error, dict):
+                    error = error.get("message")
+                payload.update(status="error", error=stringify_tool_output(error or output) or f"{name} selhal")
+            else:
+                payload.update(status="completed", output=stringify_tool_output(output))
+        return [AgentEvent("tool", payload)]
+
+
 def _stringify(content: Any) -> str:
     """Sjednotí různé tvary tool výstupu Claude (str / list bloků / dict) na text; obrázky nahradí zástupcem."""
     return stringify_tool_output(content)
@@ -448,18 +542,17 @@ def _stringify(content: Any) -> str:
 
 
 class AgentWrapper:
-    """Společné rozhraní nad OpenCode / Claude Code runnerem.
+    """Společné rozhraní nad runnery.
 
     ``stream(prompt)`` je async generátor jednotných :class:`AgentEvent`. Na konci
     proudu vždy zazní právě jeden ``result`` event — buď nativní (Claude), nebo
-    dopočítaný z ``runner.last_usage`` / ``last_cost_usd`` (OpenCode).
+    dopočítaný z ``runner.last_usage`` / ``last_cost_usd`` (OpenCode, Codex).
     """
 
     def __init__(self, config: AgentConfig) -> None:
         self.config = config
         self.adapter = normalize_adapter(config.adapter)
-        self._runner: Any = self._build_runner()
-        self._translate = _OpenCodeTranslator() if self.adapter == OPENCODE else _ClaudeTranslator(self.adapter)
+        self._runner, self._translate = self._build_adapter()
 
     # -- veřejné read-only summary z posledního běhu -----------------------
 
@@ -477,37 +570,31 @@ class AgentWrapper:
 
     # -- runner ------------------------------------------------------------
 
-    def _build_runner(self) -> Any:
+    def _build_adapter(self) -> tuple[Any, Callable[[Any], List[AgentEvent]]]:
         cfg = self.config
-        env = {"IS_SANDBOX": "1", **dict(cfg.env)}
-        if self.adapter == OPENCODE:
-            return OpenCodeRunner(
-                config=OpenCodeRunConfig(
-                    cwd=cfg.cwd,
-                    model=cfg.model,
-                    agent=cfg.agent,
-                    variant=cfg.effort,
-                    resume_session_id=cfg.resume_session_id,
-                    extra_args=cfg.extra_args,
-                    env=env,
-                    timeout_sec=cfg.timeout_sec,
-                )
-            )
-        return ClaudeCodeClient(
-            config=ClaudeRunConfig(
-                command="claude-p" if self.adapter == CLAUDE_P else "claude",
-                cwd=cfg.cwd,
-                model=cfg.model,
-                agent=cfg.agent,
-                effort=cfg.effort,
-                resume_session_id=cfg.resume_session_id,
-                extra_args=cfg.extra_args,
-                env=env,
-                timeout_sec=cfg.timeout_sec,
-                permission_mode=cfg.permission_mode,
-                disallowed_tools=cfg.disallowed_tools,
-            )
+        common = dict(
+            cwd=cfg.cwd,
+            model=cfg.model,
+            resume_session_id=cfg.resume_session_id,
+            extra_args=cfg.extra_args,
+            env={"IS_SANDBOX": "1", **cfg.env},
+            timeout_sec=cfg.timeout_sec,
         )
+        if self.adapter == CODEX:
+            codex = CodexRunConfig(**common, effort=cfg.effort)
+            return CodexRunner(config=codex), _CodexTranslator(cfg)
+        if self.adapter == OPENCODE:
+            opencode = OpenCodeRunConfig(**common, agent=cfg.agent, variant=cfg.effort)
+            return OpenCodeRunner(config=opencode), _OpenCodeTranslator()
+        claude = ClaudeRunConfig(
+            **common,
+            command="claude-p" if self.adapter == CLAUDE_P else "claude",
+            agent=cfg.agent,
+            effort=cfg.effort,
+            permission_mode=cfg.permission_mode,
+            disallowed_tools=cfg.disallowed_tools,
+        )
+        return ClaudeCodeClient(config=claude), _ClaudeTranslator(self.adapter)
 
     # -- stream ------------------------------------------------------------
 
@@ -526,7 +613,7 @@ class AgentWrapper:
                     saw_error = True
                 elif unified.type == "rate_limit":
                     rate_limits.observe(unified.data)
-                if self.adapter == OPENCODE:
+                if self.adapter in (OPENCODE, CODEX):
                     session_id = native.session_id or self._runner.session_id
                     if session_id:
                         unified.data.setdefault("session_id", session_id)
@@ -568,6 +655,7 @@ def _exit_info(returncode: Optional[int]) -> Dict[str, Any]:
 
 __all__ = [
     "OPENCODE",
+    "CODEX",
     "CLAUDE",
     "CLAUDE_P",
     "ADAPTER_ALIASES",

@@ -1,6 +1,6 @@
 # agentiscode
 
-`agentiscode` is a standalone command-line wrapper for OpenCode, Claude Code, and `claude-p`. It normalizes their
+`agentiscode` is a standalone command-line wrapper for OpenCode, Codex CLI, Claude Code, and `claude-p`. It normalizes their
 streamed events, writes workflow-friendly output files, and can optionally report progress to an Agentis task.
 
 The package is independent from Agentis Adapter. A workflow can use `agentiscode` as one optional step, just like any
@@ -38,8 +38,8 @@ sudo env PIPX_HOME=/opt/pipx PIPX_BIN_DIR=/usr/local/bin \
 /usr/local/bin/agentiscode --help
 ```
 
-The selected runtime executable must also be available in the target process's `PATH`: `opencode` (v2), `claude`, or
-`claude-p`.
+The selected runtime executable must also be available in the target process's `PATH`: `opencode` (v2), `codex`,
+`claude`, or `claude-p`. For Codex, install `@openai/codex` and run `codex login` before the first use.
 
 For development, keep the Poetry-managed environment instead:
 
@@ -52,6 +52,8 @@ poetry run agentiscode --help
 
 ```bash
 agentiscode --adapter opencode --model openai/gpt-5 "fix the failing test"
+agentiscode --adapter codex --effort high --session-output thread.txt "fix the failing test"
+agentiscode --adapter codex --resume "$(cat thread.txt)" "explain the fix"
 agentiscode --adapter claude --model claude-sonnet-4-5 "review the API"
 printf '%s' "continue the task" | agentiscode --adapter claude-p --resume SESSION_ID --json
 ```
@@ -59,7 +61,7 @@ printf '%s' "continue the task" | agentiscode --adapter claude-p --resume SESSIO
 Without `--json`, assistant text is written to stdout and activity is written to stderr. With `--json`, stdout is a
 stream of flattened JSON Lines objects such as `{"type":"text","text":"..."}`.
 
-Event types: `session`, `text`, `reasoning`, `tool` (`status` `running` → `completed`/`error`), `step` (per-turn
+Event types: `session`, `text`, `reasoning`, `tool` (`status` `running` → `completed`/`error`), `step` (token
 usage), `api_retry` (Claude retrying an API call), `rate_limit` (Claude subscription limit state: `status`, `resets_at`
 unix seconds, `rate_limit_type`), `stderr`, `error`, and exactly one final `result`. For Claude the
 `result` also carries the final answer (`result`), `structured_output` (with `--json-schema`), `subtype`, `num_turns`,
@@ -69,6 +71,12 @@ was computed by the wrapper because the runtime did not emit one (crash, timeout
 
 A `tool` event's `output` is plain text. Image and document blocks (base64 screenshots read through `Read`, PDFs) are
 replaced by a short placeholder such as `[image image/jpeg, 210 KB]`.
+
+The `codex` adapter runs `codex exec --json` with the prompt on stdin. It uses `--skip-git-repo-check` and defaults to
+`--sandbox workspace-write`. To restrict it to reading files, pass `--extra-args-json '["--sandbox","read-only"]'`.
+Use a Codex model name without a provider prefix, or omit `--model` to use the Codex default. Codex reports complete
+message items; `commentary` is streamed but excluded from `--final-output` and the final Agentis comment. The thread
+ID is the session ID. On resume, Codex can report cumulative token counts for the whole thread in `step` and `result`.
 
 OpenCode v2 reports tool calls through `run --format json` only when they finish. To show a call while it runs,
 `agentiscode` also reads tool starts from the OpenCode server (`opencode api GET /api/event`) and emits a `running`
@@ -93,10 +101,10 @@ When a Claude run fails because the subscription limit is exhausted, the `result
 
 | Option | Purpose |
 | --- | --- |
-| `-a`, `--adapter NAME` | Required runtime: `opencode`, `claude`, or `claude-p`; aliases include `oc`, `cloud`, `cc`, and `cp`. |
+| `-a`, `--adapter NAME` | Required runtime: `opencode`, `codex`, `claude`, or `claude-p`; aliases include `oc`, `cloud`, `cc`, and `cp`. |
 | `-m`, `--model MODEL` | Model passed to the selected runtime. |
-| `-e`, `--effort VALUE` | Claude `--effort`; for OpenCode appended to the model as `provider/model#variant` (requires `--model`). |
-| `--agent NAME` | Named agent or CLI mode. |
+| `-e`, `--effort VALUE` | Claude and Codex `--effort`; for OpenCode appended to the model as `provider/model#variant` (requires `--model`). |
+| `--agent NAME` | Named agent or CLI mode. For Codex, sets the Agentis telemetry mode only. |
 | `--cwd PATH` | Working directory; defaults to the current directory. |
 | `--resume SESSION_ID` | Resume an existing coding-agent session. |
 | `--timeout SECONDS` | Whole-run timeout; `0` means no timeout. |
@@ -143,6 +151,8 @@ agentiscode --adapter claude --model claude-sonnet-5-5 \
 - Claude and `claude-p` receive the schema natively (`--json-schema`); the answer is taken from `structured_output`.
   The top-level `$schema` key is not forwarded (Claude Code's validator only knows its default draft); local
   validation still honours it.
+- Codex receives the schema file via its native `--output-schema` option, including on resume. Use a schema compatible
+  with the model's strict structured output format; the final text is parsed as JSON.
 - OpenCode has no native support, so the schema is appended to the prompt and the JSON is parsed from the final text
   (Markdown code fences and surrounding prose are tolerated).
 - The answer is always validated locally as well. When it does not match, the same session is resumed (`--resume`)
