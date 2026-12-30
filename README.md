@@ -73,9 +73,10 @@ replaced by a short placeholder such as `[image image/jpeg, 210 KB]`.
 OpenCode v2 reports tool calls through `run --format json` only when they finish. In Agentis, each call appears
 with its input and result (`completed` or `error`) without a preceding `running` event.
 
-If `opencode run` keeps waiting after the final step or reports `background_wait`, `agentiscode` checks the
-session outcome. Once OpenCode reports `idle` with `succeeded`, `agentiscode` saves the result and exits
-without waiting for background jobs. It stops only the local CLI client, leaving jobs on the shared server running.
+`agentiscode` waits for `opencode run` to exit before emitting `result`. A successful turn (`idle` with
+`succeeded`) can still be followed by results from background commands or subagents and another agent turn.
+While waiting, `agentiscode` checks for failed turns so a background job cannot hide a failure. A persistent
+process such as a dev server can keep the run open indefinitely; use `--timeout SECONDS` to limit the whole run.
 
 When Claude ends a turn while a background task (Monitor, background Bash, subagent) is still running, `agentiscode`
 keeps the run open. Claude starts another turn when the task reports, and only the last turn's `result` is emitted, with

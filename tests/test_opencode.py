@@ -365,6 +365,11 @@ class _HangingProcess:
         self.stdout.closed.set()
         self.stderr.closed.set()
 
+    def finish_with_text(self, text: str) -> None:
+        event = {"type": "text", "sessionID": "ses_1", "part": {"type": "text", "text": text}}
+        self.stdout._buffer.extend((json.dumps(event) + "\n").encode())
+        self.end(0)
+
     def kill(self) -> None:
         self.end(-9)
 
@@ -389,6 +394,7 @@ def _run_hanging(
     *,
     jobs: list[dict[str, Any]] | None = None,
     background_wait: bool = True,
+    followup: str | None = None,
 ) -> dict[str, Any]:
     if jobs is None:
         jobs = [{"id": "sh_1", "kind": "shell", "title": "npm run dev"}]
@@ -404,6 +410,10 @@ def _run_hanging(
         if " api " not in command:
             return run_proc
         api_calls.append(command)
+        if followup is not None and len(api_calls) > len(api_answers):
+            # Po poslední kontrole se agent znovu probudí a CLI samo skončí.
+            run_proc.finish_with_text(followup)
+            return _ApiProcess([])
         return _ApiProcess(api_answers[min(len(api_calls), len(api_answers)) - 1])
 
     def fake_signal_group(proc: Any, signum: int) -> None:
@@ -455,37 +465,24 @@ _FINISHED = [
 ]
 
 
-@pytest.mark.parametrize(
-    "jobs",
-    [
-        [],
-        [{"kind": "shell", "title": "runuser -u www-data -- node server/index.js"}],
-        [{"kind": "shell", "title": "npm run dev -- --port 5328"}],
-        [{"kind": "shell", "title": "npm run dev"}, {"kind": "subagent", "title": "Review"}],
-        [{"kind": "unknown"}],
-    ],
-)
-def test_succeeded_session_detaches_client_regardless_of_background_jobs(monkeypatch, jobs) -> None:
-    result = _run_hanging(monkeypatch, [_FINISHED], jobs=jobs)
-    assert [e.type for e in result["events"]] == ["session_start", "part", "background_wait"]
-    assert len(result["api_calls"]) == 1
-    assert result["proc"].signals == []  # SIGTERM by zrušil i práci na sdíleném serveru.
-    assert result["proc"].returncode == -9
+@pytest.mark.parametrize("background_wait", [True, False])
+def test_stream_waits_for_followup_after_successful_turn(monkeypatch, background_wait) -> None:
+    jobs = [{"kind": "shell", "title": "node measure.mjs"}, {"kind": "subagent", "title": "Review"}]
+    result = _run_hanging(monkeypatch, [_FINISHED], jobs=jobs, background_wait=background_wait, followup="30/30")
+    events = result["events"]
+    assert events[-1].type == "part"
+    assert events[-1].data["part"]["text"] == "30/30"
+    assert result["proc"].signals == []
+    assert result["client"].last_exit_code == 0
     assert result["client"].last_error is None
 
 
-def test_stream_finishes_after_stop_without_background_wait(monkeypatch) -> None:
-    result = _run_hanging(monkeypatch, [_FINISHED], background_wait=False)
-    assert [e.type for e in result["events"]] == ["session_start", "part"]
-    assert len(result["api_calls"]) == 1
-    assert result["proc"].returncode == -9
-
-
-def test_stream_rechecks_until_session_is_idle_and_succeeded(monkeypatch) -> None:
+def test_stream_detects_later_failure_after_successful_turn(monkeypatch) -> None:
     running = [_FINISHED[1], *_FINISHED]
-    result = _run_hanging(monkeypatch, [[], running, [{"type": "idle"}], [_FINISHED[0]]])
-    assert len(result["api_calls"]) == 4
-    assert not any(e.type == "error" for e in result["events"])
+    failed = [{"type": "idle", "outcome": "failed", "error": _LIMIT_ERROR}]
+    result = _run_hanging(monkeypatch, [_FINISHED, [], running, [{"type": "idle"}], failed])
+    assert [e.data["error"] for e in result["events"] if e.type == "error"] == [_LIMIT_ERROR]
+    assert result["proc"].signals == [signal.SIGTERM]
 
 
 def test_stream_timeout_kills_silent_process(monkeypatch) -> None:

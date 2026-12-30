@@ -28,9 +28,9 @@ pozadí (typicky dev server), ``opencode run`` vypíše ``background_wait`` a č
 až úloha skončí a agenta znovu probudí. Chybu turnu (např. vyčerpaný limit
 předplatného) přitom vypíše až po doběhnutí všech úloh — u dev serveru tedy
 nikdy a běh visí. Runner proto po ``background_wait`` stav session ověřuje přes
-``opencode api``. Po selhání vydá ``error`` a ukončí ``opencode run``. Po
-úspěchu odpojí čekajícího klienta bez rušení úloh na sdíleném serveru.
-Totéž kontroluje po závěrečném kroku, pokud klient neukončí stream sám.
+``opencode api``. Totéž kontroluje po závěrečném kroku, pokud klient neukončí
+stream sám. Po selhání vydá ``error`` a ukončí ``opencode run``. Úspěch turnu
+není konec běhu — i po něm čteme stream až do ukončení klienta.
 """
 
 from __future__ import annotations
@@ -295,7 +295,6 @@ class OpenCodeRunner:
         # Kdy ověřit stav session po background_wait nebo posledním kroku.
         check_at: Optional[float] = None
         waiting_jobs: List[Any] = []
-        detached = False
         kill_handle: Optional[asyncio.TimerHandle] = None
         try:
             timeout = cfg.timeout_sec if cfg.timeout_sec and cfg.timeout_sec > 0 else None
@@ -328,19 +327,11 @@ class OpenCodeRunner:
                             check_at = None
                             continue
                         error = failed_turn_error(messages)
-                        latest = messages[0] if messages and isinstance(messages[0], dict) else {}
-                        succeeded = latest.get("type") == "idle" and latest.get("outcome") == "succeeded"
-                        if error is None and not succeeded:
+                        if error is None:
+                            # I po idle/succeeded může výsledek úlohy spustit další turn.
                             check_at = loop.time() + BACKGROUND_CHECK_INTERVAL_SEC
                             continue
                         check_at = None
-                        if error is None:
-                            # SIGTERM by přes OpenCode API přerušil i úlohy na serveru.
-                            # Ukončíme jen lokálního klienta, který pořád čeká na jejich výsledky.
-                            with contextlib.suppress(ProcessLookupError):
-                                proc.kill()
-                                detached = True
-                            break
                         produced_error = True
                         self.last_error = error
                         titles = ", ".join(
@@ -418,7 +409,7 @@ class OpenCodeRunner:
             for line in tail:
                 yield OpenCodeEvent("stderr", {"line": line})
 
-            if proc.returncode and not produced_error and not detached:
+            if proc.returncode and not produced_error:
                 message = self._failure_message(
                     cfg,
                     args,
