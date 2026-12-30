@@ -560,9 +560,10 @@ class ClaudeActivityMapper:
         info["finish"] = finish
         state.usage_recorded = True
 
-    def _close_assistant(self, state: _AssistantState) -> bool:
+    def _close_assistant(self, state: _AssistantState, *, tools_done: bool = True) -> bool:
         """Uzavře assistant zprávu a přidá jí StepFinishPart (jeden na zprávu).
-        Voláno při přechodu na nové claude msg id nebo na finálním `result`."""
+        Voláno při přechodu na nové claude msg id nebo na finálním `result`.
+        S ``tools_done=False`` nechá běžící nástroje běžet; uzavře je až `tool_result`."""
         if state.closed:
             return False
         self._dirty.add(state.msg_idx)
@@ -571,7 +572,7 @@ class ClaudeActivityMapper:
         now = _now()
         # Step boundary proves every tool in this turn returned, even if its
         # terminal stream event was dropped or arrived out of order.
-        for part in parts:
+        for part in parts if tools_done else ():
             tool_state = part.get("state")
             if part.get("type") != "tool" or not isinstance(tool_state, dict):
                 continue
@@ -603,13 +604,15 @@ class ClaudeActivityMapper:
         state.closed = True
         return True
 
-    def _finalize_assistant(self, usage: Optional[Dict[str, Any]], cost: Any, finish: str) -> bool:
+    def _finalize_assistant(
+        self, usage: Optional[Dict[str, Any]], cost: Any, finish: str, *, tools_done: bool = True
+    ) -> bool:
         """Zapíše tokeny a rovnou zprávu uzavře (jeden turn = jedna zpráva).
         Používá se tam, kde nemáme claude msg id pro seskupení (legacy assistant
         zprávy bez id, `step_finish`, fallback z `result`)."""
         state = self._ensure_assistant()
         self._record_usage(state, usage, cost, finish)
-        self._close_assistant(state)
+        self._close_assistant(state, tools_done=tools_done)
         return True
 
     def _on_assistant_message(self, data: Dict[str, Any]) -> bool:
@@ -636,7 +639,9 @@ class ClaudeActivityMapper:
     def _on_step_finish(self, data: Dict[str, Any]) -> bool:
         self._tokens_from_steps = True
         # Konec kroku neznamená konec session; ten označí až `mark_finished`.
-        return self._finalize_assistant(data.get("usage"), data.get("cost_usd"), "tool-calls")
+        return self._finalize_assistant(
+            data.get("usage"), data.get("cost_usd"), "tool-calls", tools_done=data.get("tools_done", True)
+        )
 
     def _on_result(self, data: Dict[str, Any]) -> bool:
         if self._tokens_from_steps:
@@ -660,25 +665,28 @@ class ClaudeActivityMapper:
         self._dirty.add(len(self._messages) - 1)
         return True
 
-    def close_background_tools(self) -> bool:
-        """Na konci běhu uzavře úlohy na pozadí, jejichž konec nepřišel — proces
-        zanikl spolu s agentem, takže je označí jako chybu."""
+    def close_running_tools(self) -> bool:
+        """Na konci běhu uzavře nástroje a úlohy na pozadí, jejichž konec nepřišel
+        (timeout, zabitý agent) — jinak by v Agentisu zůstaly navždy běžící."""
         changed = False
         for msg_idx, entry in enumerate(self._messages):
             for part in entry["parts"]:
                 tool_state = part.get("state")
                 if part.get("type") != "tool" or not isinstance(tool_state, dict):
                     continue
-                if tool_state.get("status") != "running" or not (tool_state.get("metadata") or {}).get(
-                    "background_task_id"
-                ):
+                if tool_state.get("status") != "running":
                     continue
+                in_background = (tool_state.get("metadata") or {}).get("background_task_id")
                 time_obj = dict(tool_state.get("time") or {})
                 time_obj["end"] = _now()
                 part["state"] = {
                     "status": "error",
                     "input": tool_state.get("input") or {},
-                    "error": "Proces na pozadí skončil spolu s během agenta bez výsledku.",
+                    "error": (
+                        "Proces na pozadí skončil spolu s během agenta bez výsledku."
+                        if in_background
+                        else "Běh agenta skončil dřív, než nástroj vrátil výsledek."
+                    ),
                     "metadata": tool_state.get("metadata") or {},
                     "time": time_obj,
                 }

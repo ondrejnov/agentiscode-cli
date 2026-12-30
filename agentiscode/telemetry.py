@@ -88,7 +88,12 @@ def _unified_to_native(event: AgentEvent) -> Optional[ClaudeEvent]:
             return ClaudeEvent("tool_result", result_data)
         return None
     if t == "step":
-        return ClaudeEvent("step_finish", {"usage": d.get("usage"), "cost_usd": d.get("cost_usd")})
+        # OpenCode posílá `step` až po doběhnutí nástrojů kroku. Claude ho posílá s prvním
+        # kouskem zprávy (nese `message_id`), kdy její nástroje teprve začínají běžet.
+        return ClaudeEvent(
+            "step_finish",
+            {"usage": d.get("usage"), "cost_usd": d.get("cost_usd"), "tools_done": not d.get("message_id")},
+        )
     if t == "result":
         return ClaudeEvent(
             "result",
@@ -315,7 +320,7 @@ class AgentisTelemetry:
         # než run uzavřeme.
         self._stop_pusher()
         for session_id, state in self._sessions.items():
-            state.mapper.close_background_tools()
+            state.mapper.close_running_tools()
             state.mapper.mark_finished()
             if not state.bound:
                 self._bind_session(

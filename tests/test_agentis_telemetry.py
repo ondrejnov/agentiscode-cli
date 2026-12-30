@@ -796,3 +796,69 @@ def test_telemetry_push_interval_sends_first_change_without_waiting() -> None:
         time.sleep(0.01)
     assert "session.store_activity_log" in client.methods()
     telemetry.close()
+
+
+def test_telemetry_shows_running_opencode_tool_and_closes_it_when_run_dies() -> None:
+    from agentiscode.runners.opencode import OpenCodeEvent
+
+    translate = _OpenCodeTranslator()
+    client = FakeClient()
+    telemetry = AgentisTelemetry(task_id="task-1", prompt="x", adapter="opencode", client=client, run_id="run-1")
+
+    def tool(call_id: str, state: dict[str, Any]) -> OpenCodeEvent:
+        part = {"type": "tool", "id": call_id, "tool": "shell", "state": {"input": {"command": call_id}, **state}}
+        return OpenCodeEvent("part", {"part": part})
+
+    def tool_states() -> list[tuple[str, str]]:
+        parts = [part for message in client.transcript() for part in message["parts"]]
+        return [(p["callID"], p["state"]["status"]) for p in parts if p["type"] == "tool"]
+
+    def handle(native: OpenCodeEvent) -> None:
+        for event in translate(native):
+            telemetry.handle(event)
+
+    telemetry.start()
+    handle(OpenCodeEvent("session_start", {"session_id": "ses_1"}))
+    handle(tool("c1", {"status": "running"}))
+    assert tool_states() == [("c1", "running")]
+    handle(tool("c1", {"status": "completed", "output": "ok"}))
+    # Dokončení doplní tutéž kartu, nezaloží druhou.
+    assert tool_states() == [("c1", "completed")]
+
+    handle(tool("c2", {"status": "running"}))
+    telemetry.finish()
+    assert tool_states() == [("c1", "completed"), ("c2", "error")]
+
+
+def test_telemetry_keeps_claude_tool_running_until_its_result() -> None:
+    from agentiscode.core import _ClaudeTranslator
+    from agentiscode.runners.claude import ClaudeCodeClient
+
+    runner, translate = ClaudeCodeClient(), _ClaudeTranslator()
+    client = FakeClient()
+    telemetry = AgentisTelemetry(task_id="task-1", prompt="x", adapter="claude", client=client, run_id="run-1")
+
+    def feed(raw: dict[str, Any]) -> dict[str, str]:
+        for native in runner._normalize(raw):
+            for event in translate(native):
+                telemetry.handle(event)
+        parts = [part for message in client.transcript() for part in message["parts"]]
+        return {p["callID"]: p["state"]["status"] for p in parts if p["type"] == "tool"}
+
+    def tool_use(call_id: str) -> dict[str, Any]:
+        # Zpráva jen s nástrojem: `usage` (→ `step`) přijde hned s ním.
+        block = {"type": "tool_use", "id": call_id, "name": "Bash", "input": {"command": "sleep 15s"}}
+        message = {"id": "msg_1", "content": [block], "usage": {"input_tokens": 1, "output_tokens": 1}}
+        return {"type": "assistant", "session_id": "s1", "message": message}
+
+    def tool_result(call_id: str) -> dict[str, Any]:
+        block = {"type": "tool_result", "tool_use_id": call_id, "content": "ok"}
+        return {"type": "user", "session_id": "s1", "message": {"content": [block]}}
+
+    telemetry.start()
+    runner._normalize({"type": "system", "subtype": "init", "session_id": "s1"})
+    telemetry.handle(AgentEvent("session", {"session_id": "s1", "model": "m", "cwd": "/w"}))
+    assert feed(tool_use("t1")) == {"t1": "running"}
+    assert feed(tool_use("t2")) == {"t1": "running", "t2": "running"}
+    assert feed(tool_result("t2")) == {"t1": "running", "t2": "completed"}
+    assert feed(tool_result("t1")) == {"t1": "completed", "t2": "completed"}

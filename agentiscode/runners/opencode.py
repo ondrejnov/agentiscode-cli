@@ -31,6 +31,10 @@ nikdy a běh visí. Runner proto po ``background_wait`` stav session ověřuje p
 ``opencode api``. Totéž kontroluje po závěrečném kroku, pokud klient neukončí
 stream sám. Po selhání vydá ``error`` a ukončí ``opencode run``. Úspěch turnu
 není konec běhu — i po něm čteme stream až do ukončení klienta.
+
+Běžící nástroje: ``opencode run`` vypíše nástroj až po dokončení. Jeho start
+(``session.tool.called``) proto čteme souběžně z ``opencode api GET /api/event``
+a vydáváme jako ``part`` se ``state.status == "running"`` (viz ``_ToolStartWatcher``).
 """
 
 from __future__ import annotations
@@ -54,6 +58,12 @@ BACKGROUND_CHECK_INTERVAL_SEC = 30.0
 _FINAL_STEP_GRACE_SEC = 0.5
 #: Lhůta (s) na dotaz ``opencode api`` na stav session.
 _SESSION_CHECK_TIMEOUT_SEC = 30.0
+#: O kolik (s) pozdržet start nástroje. Rychlé nástroje tak přijdou rovnou dokončené
+#: a text vypsaný před nástrojem stihne dorazit z druhého procesu dřív.
+_TOOL_START_DELAY_SEC = 0.3
+#: Jak často (s) se ptát, jestli už běží služba OpenCode.
+_SERVICE_POLL_SEC = 0.5
+_TOOL_START_EVENTS = ("session.tool.input.started", "session.tool.called")
 #: Lhůta (s) mezi SIGTERM a SIGKILL při ukončování ``opencode run``.
 _TERMINATE_GRACE_SEC = 5.0
 
@@ -144,6 +154,134 @@ class OpenCodeRunConfig:
         if self.extra_args:
             args += list(self.extra_args)
         return args
+
+
+# ---------------------------------------------------------------------------
+# Starty nástrojů
+# ---------------------------------------------------------------------------
+
+
+class _ToolStartWatcher:
+    """Čte starty nástrojů jedné session ze streamu ``/api/event``.
+
+    Stream se otevírá hned se startem ``opencode run``, tedy dřív, než známe id nové
+    session: model umí zavolat nástroj pár ms po začátku kroku a pozdější připojení
+    by start propáslo. Session se proto filtruje až při výdeji.
+
+    Best-effort: když stream nejde otevřít nebo spadne, nástroje se jen ukážou až
+    po dokončení. ``ensure_running`` se volá i na začátku každého kroku, takže se
+    spadlý stream s dalším krokem obnoví.
+    """
+
+    def __init__(self, cfg: OpenCodeRunConfig, session_id: Callable[[], Optional[str]]) -> None:
+        self._cfg = cfg
+        self._session_id = session_id
+        # `--standalone` má soukromý server, ke kterému se druhý klient nepřipojí.
+        self._enabled = "--standalone" not in cfg.extra_args
+        self._task: Optional["asyncio.Task[None]"] = None
+        self._names: Dict[str, str] = {}
+        self._finished: set[str] = set()
+        self._started: asyncio.Queue[Dict[str, Any]] = asyncio.Queue()
+
+    def ensure_running(self) -> None:
+        if self._enabled and (self._task is None or self._task.done()):
+            self._task = asyncio.create_task(self._watch())
+
+    def mark_finished(self, call_id: Any) -> None:
+        if isinstance(call_id, str):
+            self._finished.add(call_id)
+
+    async def next_started(self) -> Dict[str, Any]:
+        """Další nástroj, který běží déle než ``_TOOL_START_DELAY_SEC``."""
+        while True:
+            part = await self._started.get()
+            # Stream nese eventy všech session na serveru.
+            if part["sessionID"] == self._session_id() and not self.is_finished(part):
+                return part
+
+    def is_finished(self, part: Dict[str, Any]) -> bool:
+        return part["id"] in self._finished
+
+    async def close(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+
+    async def _spawn(self, args: List[str]) -> Any:
+        cfg = self._cfg
+        return await asyncio.create_subprocess_exec(
+            *command_argv(cfg.command, args),
+            cwd=cfg.cwd,
+            env={**os.environ, **cfg.env},
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            **spawn_kwargs(),
+        )
+
+    async def _wait_for_service(self) -> bool:
+        """Počká, až službu nastartuje ``opencode run``.
+
+        ``opencode api`` by ji spustil sám; dva souběžné starty se perou o port
+        a prohrát může i ``run``, tedy celý běh agenta.
+        """
+        while True:
+            proc = await self._spawn(["service", "status"])
+            try:
+                stdout, _ = await proc.communicate()
+            finally:
+                kill_tree(proc)  # no-op, pokud už skončil
+            if proc.returncode != 0:
+                return False
+            if stdout.strip().startswith(b"http"):
+                return True
+            await asyncio.sleep(_SERVICE_POLL_SEC)
+
+    async def _watch(self) -> None:
+        cfg = self._cfg
+        query = "&".join(f"types={name}" for name in _TOOL_START_EVENTS)
+        server_args = _server_args(cfg.extra_args)
+        try:
+            if not server_args and not await self._wait_for_service():
+                return
+            proc = await self._spawn(["api", *server_args, "GET", f"/api/event?{query}"])
+        except OSError:
+            return
+        try:
+            read_line = _unbounded_line_reader(proc.stdout)
+            while line := await read_line():
+                self._on_line(line)
+        finally:
+            kill_tree(proc)
+            await proc.wait()
+
+    def _on_line(self, line: bytes) -> None:
+        # SSE: `data: {...}`; ostatní řádky jsou heartbeat a oddělovače.
+        if not line.startswith(b"data:"):
+            return
+        try:
+            event = json.loads(line[len(b"data:") :])
+        except ValueError:
+            return
+        data = event.get("data") if isinstance(event, dict) else None
+        if not isinstance(data, dict):
+            return
+        call_id = data.get("id")
+        if not isinstance(call_id, str) or not call_id:
+            return
+        if event.get("type") == "session.tool.input.started":
+            if isinstance(data.get("name"), str):
+                self._names[call_id] = data["name"]
+        elif event.get("type") == "session.tool.called" and call_id in self._names:
+            part = {
+                "type": "tool",
+                "id": call_id,
+                "tool": self._names.pop(call_id),
+                "sessionID": data.get("sessionID"),
+                "messageID": data.get("assistantMessageID"),
+                "state": {"status": "running", "input": data.get("input")},
+            }
+            asyncio.get_running_loop().call_later(_TOOL_START_DELAY_SEC, self._started.put_nowait, part)
 
 
 # ---------------------------------------------------------------------------
@@ -296,6 +434,9 @@ class OpenCodeRunner:
         check_at: Optional[float] = None
         waiting_jobs: List[Any] = []
         kill_handle: Optional[asyncio.TimerHandle] = None
+        tool_starts = _ToolStartWatcher(cfg, lambda: self.session_id)
+        tool_starts.ensure_running()
+        pending_start = asyncio.ensure_future(tool_starts.next_started())
         try:
             timeout = cfg.timeout_sec if cfg.timeout_sec and cfg.timeout_sec > 0 else None
             deadline = (loop.time() + timeout) if timeout else None
@@ -310,7 +451,15 @@ class OpenCodeRunner:
                     pending_read = asyncio.ensure_future(read_stdout_line())
                 wakeups = [at for at in (deadline, check_at) if at is not None]
                 wait = max(min(wakeups) - loop.time(), 0.0) if wakeups else None
-                done, _ = await asyncio.wait({pending_read}, timeout=wait)
+                done, _ = await asyncio.wait(
+                    {pending_read, pending_start}, timeout=wait, return_when=asyncio.FIRST_COMPLETED
+                )
+                if pending_start in done:
+                    part = pending_start.result()
+                    pending_start = asyncio.ensure_future(tool_starts.next_started())
+                    if not tool_starts.is_finished(part):
+                        yield OpenCodeEvent("part", {"part": part}, session_id=self.session_id)
+                    continue
                 if not done:
                     now = loop.time()
                     if deadline is not None and now >= deadline:
@@ -382,10 +531,16 @@ class OpenCodeRunner:
                         check_at = loop.time()
                     elif normalized.type == "part" and self.session_id and kill_handle is None:
                         part = normalized.data["part"]
-                        if part.get("type") == "step-finish" and part.get("reason") == "stop":
+                        if part.get("type") == "step-start":
+                            tool_starts.ensure_running()
+                        elif part.get("type") == "tool":
+                            tool_starts.mark_finished(part.get("id"))
+                        elif part.get("type") == "step-finish" and part.get("reason") == "stop":
                             check_at = loop.time() + _FINAL_STEP_GRACE_SEC
                     yield normalized
         finally:
+            pending_start.cancel()
+            await tool_starts.close()
             if pending_read is not None and not pending_read.done():
                 pending_read.cancel()
                 with contextlib.suppress(BaseException):

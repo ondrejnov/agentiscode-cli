@@ -388,6 +388,17 @@ class _ApiProcess:
         return self._stdout, b""
 
 
+class _StatusProcess(_ApiProcess):
+    """`opencode service status`: URL běžící služby, nebo `stopped`."""
+
+    def __init__(self, status: str) -> None:
+        self.returncode = 0
+        self._stdout = f"{status}\n".encode()
+
+    def kill(self) -> None:
+        pass
+
+
 def _run_hanging(
     monkeypatch,
     api_answers: list[list[dict[str, Any]]],
@@ -501,3 +512,138 @@ def test_stream_timeout_kills_silent_process(monkeypatch) -> None:
 
     assert events == [{"type": "error", "message": "timeout po 0.05s"}]
     assert run_proc.returncode == -9
+
+
+# ---------------------------------------------------------------------------
+# Běžící nástroje (start z /api/event)
+# ---------------------------------------------------------------------------
+
+
+def _sse(event_type: str, call_id: str, *, session_id: str = "ses_1", **data: Any) -> str:
+    event = {"type": event_type, "data": {"sessionID": session_id, "assistantMessageID": "msg_1", "id": call_id, **data}}
+    return f"data: {json.dumps(event)}\n\n"
+
+
+def _tool_start(call_id: str, command: str, **kwargs: Any) -> list[str]:
+    return [
+        _sse("session.tool.input.started", call_id, name="shell", **kwargs),
+        _sse("session.tool.called", call_id, input={"command": command}, **kwargs),
+    ]
+
+
+def _tool_done(call_id: str, command: str) -> str:
+    state = {"status": "completed", "input": {"command": command}, "output": "ok"}
+    part = {"type": "tool", "id": call_id, "tool": "shell", "state": state}
+    return json.dumps({"type": "tool_use", "sessionID": "ses_1", "part": part}) + "\n"
+
+
+def _run_with_tool_events(
+    monkeypatch, sse_lines: list[str] | None, *, before: list[str], after: list[str], extra_args: list[str] | None = None
+) -> dict[str, Any]:
+    """`opencode run` vypíše `before`, chvíli mlčí (běží nástroj), pak vypíše `after` a skončí."""
+    step_start = {"type": "step_start", "sessionID": "ses_1", "part": {"type": "step-start"}}
+    run_proc = _HangingProcess([json.dumps(step_start) + "\n", *before])
+    watchers: list[_HangingProcess] = []
+    commands: list[str] = []
+
+    # Služba naběhne až po chvíli; do té doby se čtečka nesmí připojit (nastartovala by ji sama).
+    statuses = iter(["stopped", "http://127.0.0.1:1"])
+
+    async def fake_create_subprocess_exec(*args: Any, **kwargs: Any) -> Any:
+        if " service status" in args[-1]:
+            commands.append("status")
+            return _StatusProcess(next(statuses))
+        if " api " not in args[-1]:
+            return run_proc
+        commands.append(args[-1])
+        if sse_lines is None:
+            raise OSError("opencode api nejde spustit")
+        watchers.append(_HangingProcess(sse_lines))
+        return watchers[-1]
+
+    monkeypatch.setattr("agentiscode.runners.opencode.asyncio.create_subprocess_exec", fake_create_subprocess_exec)
+    monkeypatch.setattr("agentiscode.runners.opencode.kill_tree", lambda proc: proc.kill())
+    monkeypatch.setattr("agentiscode.runners.opencode._TOOL_START_DELAY_SEC", 0.02)
+    monkeypatch.setattr("agentiscode.runners.opencode._SERVICE_POLL_SEC", 0.01)
+
+    async def collect() -> list[tuple[str, str]]:
+        def finish_run() -> None:
+            run_proc.stdout._buffer.extend("".join(after).encode())
+            run_proc.end(0)
+
+        asyncio.get_running_loop().call_later(0.15, finish_run)
+        client = OpenCodeRunner(extra_args=extra_args or [], timeout_sec=2)
+        parts = [e.data["part"] async for e in client.stream("Ahoj") if e.type == "part"]
+        return [(p["id"], p["state"]["status"]) for p in parts if p["type"] == "tool"]
+
+    tools = asyncio.run(asyncio.wait_for(collect(), timeout=5))
+    return {"tools": tools, "watchers": watchers, "commands": commands}
+
+
+@pytest.mark.tool_starts
+def test_stream_reports_slow_tool_as_running_before_result(monkeypatch) -> None:
+    sse = [
+        ": heartbeat\n",
+        "data: neplatny json\n",
+        *_tool_start("call_other", "ls", session_id="ses_2"),
+        *_tool_start("call_fast", "true"),
+        *_tool_start("call_slow", "sleep 60"),
+    ]
+    result = _run_with_tool_events(
+        monkeypatch, sse, before=[_tool_done("call_fast", "true")], after=[_tool_done("call_slow", "sleep 60")]
+    )
+
+    # Rychlý nástroj ani nástroj cizí session `running` nedostane.
+    assert result["tools"] == [("call_fast", "completed"), ("call_slow", "running"), ("call_slow", "completed")]
+    assert result["commands"] == [
+        "status",
+        "status",
+        "exec opencode api GET '/api/event?types=session.tool.input.started&types=session.tool.called'",
+    ]
+    # Čtečka eventů nesmí přežít konec běhu.
+    assert [w.returncode for w in result["watchers"]] == [-9]
+
+
+@pytest.mark.tool_starts
+def test_stream_opens_tool_events_before_first_run_output(monkeypatch) -> None:
+    # Model může zavolat nástroj hned na začátku kroku; čekání na `step_start` by start propáslo.
+    order: list[str] = []
+
+    class _LoggedStream(_HangingStream):
+        async def read(self, n: int = -1) -> bytes:
+            await asyncio.sleep(0.02)
+            order.append("run output")
+            return await super().read(n)
+
+    run_proc = _HangingProcess([])
+    run_proc.stdout = _LoggedStream([_tool_done("call_1", "ls")])
+
+    async def fake_create_subprocess_exec(*args: Any, **kwargs: Any) -> Any:
+        if " service status" in args[-1]:
+            return _StatusProcess("http://127.0.0.1:1")
+        if " api " in args[-1]:
+            order.append("events")
+            return _HangingProcess([])
+        order.append("run")
+        asyncio.get_running_loop().call_later(0.06, run_proc.end, 0)
+        return run_proc
+
+    monkeypatch.setattr("agentiscode.runners.opencode.asyncio.create_subprocess_exec", fake_create_subprocess_exec)
+    monkeypatch.setattr("agentiscode.runners.opencode.kill_tree", lambda proc: proc.kill())
+
+    async def collect() -> None:
+        async for _ in OpenCodeRunner().stream("Ahoj"):
+            pass
+
+    asyncio.run(asyncio.wait_for(collect(), timeout=5))
+    assert order[:3] == ["run", "events", "run output"]
+
+
+@pytest.mark.tool_starts
+@pytest.mark.parametrize(("sse", "extra_args"), [(None, []), (_tool_start("call_1", "ls"), ["--standalone"])])
+def test_stream_without_tool_events_still_reports_results(monkeypatch, sse, extra_args) -> None:
+    result = _run_with_tool_events(
+        monkeypatch, sse, before=[], after=[_tool_done("call_1", "ls")], extra_args=extra_args
+    )
+    assert result["tools"] == [("call_1", "completed")]
+    assert result["watchers"] == []

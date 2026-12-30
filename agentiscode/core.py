@@ -33,7 +33,7 @@ turnu* (ne kumulativní). Díky tomu lze tokeny sčítat napříč turny — fin
 
 ``tool`` event se vydává při startu nástroje (``status="running"``) a znovu při
 jeho dokončení (``status="completed"`` / ``"error"``); obě fáze sdílejí ``id``.
-OpenCode v2 přes ``run --format json`` posílá až dokončení nástroje.
+U OpenCode je start best-effort a nástroje kratší než zlomek sekundy ho nemají.
 Bash přesunutý na pozadí vydá mezi nimi ještě ``running`` s ``output`` a
 ``background_task_id``; dokončení přijde až s koncem procesu na pozadí.
 
@@ -357,7 +357,7 @@ class _ClaudeTranslator:
 
 
 class _OpenCodeTranslator:
-    """OpenCode v2 ``run --format json`` posílá textové delty a výsledky nástrojů."""
+    """OpenCode v2 ``run --format json`` posílá textové delty a výsledky nástrojů; starty nástrojů doplňuje runner."""
 
     def __call__(self, event: OpenCodeEvent) -> List[AgentEvent]:
         t = event.type
@@ -421,18 +421,19 @@ class _OpenCodeTranslator:
         state = part.get("state")
         if not isinstance(call_id, str) or not call_id or not isinstance(name, str):
             return []
-        if not isinstance(state, dict) or state.get("status") not in ("completed", "error"):
+        if not isinstance(state, dict) or state.get("status") not in ("running", "completed", "error"):
             return []
         tool_input = state.get("input")
-        result_key = "output" if state["status"] == "completed" else "error"
         payload: Dict[str, Any] = {
             "id": call_id,
             "name": name,
             "status": state["status"],
             "input": tool_input,
             "title": tool_title(name, tool_input),
-            result_key: state.get(result_key),
         }
+        if state["status"] != "running":
+            result_key = "output" if state["status"] == "completed" else "error"
+            payload[result_key] = state.get(result_key)
         return [AgentEvent("tool", payload)]
 
 

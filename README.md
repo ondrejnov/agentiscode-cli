@@ -70,8 +70,10 @@ was computed by the wrapper because the runtime did not emit one (crash, timeout
 A `tool` event's `output` is plain text. Image and document blocks (base64 screenshots read through `Read`, PDFs) are
 replaced by a short placeholder such as `[image image/jpeg, 210 KB]`.
 
-OpenCode v2 reports tool calls through `run --format json` only when they finish. In Agentis, each call appears
-with its input and result (`completed` or `error`) without a preceding `running` event.
+OpenCode v2 reports tool calls through `run --format json` only when they finish. To show a call while it runs,
+`agentiscode` also reads tool starts from the OpenCode server (`opencode api GET /api/event`) and emits a `running`
+event for calls that take longer than about 0.3 s. This is best-effort: if the event stream is unavailable, and always
+with `--standalone`, a call appears only once it is `completed` or `error`.
 
 `agentiscode` waits for `opencode run` to exit before emitting `result`. A successful turn (`idle` with
 `succeeded`) can still be followed by results from background commands or subagents and another agent turn.
