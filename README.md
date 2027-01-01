@@ -62,7 +62,8 @@ Without `--json`, assistant text is written to stdout and activity is written to
 stream of flattened JSON Lines objects such as `{"type":"text","text":"..."}`.
 
 Event types: `session`, `text`, `reasoning`, `tool` (`status` `running` → `completed`/`error`), `step` (token
-usage), `api_retry` (Claude retrying an API call), `rate_limit` (Claude subscription limit state: `status`, `resets_at`
+usage), `background_wait` (OpenCode waiting for background jobs), `api_retry` (Claude retrying an API call),
+`rate_limit` (Claude subscription limit state: `status`, `resets_at`
 unix seconds, `rate_limit_type`), `stderr`, `error`, and exactly one final `result`. For Claude the
 `result` also carries the final answer (`result`), `structured_output` (with `--json-schema`), `subtype`, `num_turns`,
 `duration_ms` and, on failure, `api_error_status` / `terminal_reason` / `errors`. A `result` with `"synthetic": true`
@@ -85,6 +86,8 @@ with `--standalone`, a call appears only once it is `completed` or `error`.
 
 `agentiscode` waits for `opencode run` to exit before emitting `result`. A successful turn (`idle` with
 `succeeded`) can still be followed by results from background commands or subagents and another agent turn.
+`background_wait` lists the current `jobs` (`id`, `kind`, `title`); an empty list means the agent resumed.
+The final `result` also ends any wait. Agentis displays the job titles while waiting.
 While waiting, `agentiscode` checks for failed turns so a background job cannot hide a failure. A persistent
 process such as a dev server can keep the run open indefinitely; use `--timeout SECONDS` to limit the whole run.
 
@@ -137,6 +140,8 @@ For a new session, `--task-id` and `--project-id` are appended to the prompt as 
 ## Termination
 
 On SIGTERM/SIGINT the agent gets SIGTERM and 2 s to clean up, then SIGKILL. After that every remaining descendant gets SIGTERM, then SIGKILL after another 2 s. Descendants are found under agentiscode because it is a child subreaper on Linux. This covers processes that the agent's Bash tool started in their own sessions (for example `ultracode run` and its subagents), which a `killpg` of the agent's group does not reach. The whole shutdown fits into the 5 s grace period that `agentis-workflow` gives a step. A second signal kills the agent immediately.
+
+As a subreaper, `agentiscode` also adopts processes orphaned while the agent is still running. It reaps the finished ones every 5 s, so they do not pile up as zombies during long runs.
 
 ## Structured Output
 

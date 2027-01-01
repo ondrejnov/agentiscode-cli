@@ -7,6 +7,8 @@ všemi svými subagenty). Proto:
 
 - :func:`become_subreaper` — osiřelí potomci se přesunou pod nás, ne pod init,
   takže je po smrti agenta pořád najdeme ve stromu pod naším PID;
+- :func:`reap_orphans` — průběžně sklízí adoptované sirotky, kteří už skončili
+  (init by to udělal za nás, subreaper musí sám);
 - :func:`terminate_descendants` — SIGTERM všem potomkům, krátká lhůta na úklid,
   pak SIGKILL zbytku;
 - :func:`die_with_parent` — PDEATHSIG na nás samotné (pro volající, kteří nás
@@ -17,18 +19,22 @@ Mimo Linux (bez ``prctl`` a ``/proc``) se nic neděje.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
 import signal
 import sys
 import time
-from typing import Dict, List, Set
+from typing import Dict, List, Set, Tuple
 
 _PR_SET_PDEATHSIG = 1
 _PR_SET_CHILD_SUBREAPER = 36
 
 #: Jak často se během lhůty kontroluje, jestli potomci už skončili.
 _POLL_SEC = 0.05
+
+#: Jak často se za běhu agenta sklízejí ukončení sirotci.
+REAP_INTERVAL_SEC = 5.0
 
 
 def _prctl(option: int, value: int) -> bool:
@@ -61,6 +67,17 @@ def die_with_parent(signum: int = signal.SIGTERM) -> bool:
     return True
 
 
+def _stat_fields(pid: int) -> List[str]:
+    """Pole ``/proc/<pid>/stat`` od stavu dál (0 = stav, 1 = PPID, 19 = čas startu); bez procesu prázdné."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            stat = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return []
+    # comm v závorkách může obsahovat mezery i závorky → parsujeme až za poslední ')'.
+    return stat[stat.rfind(")") + 2 :].split()
+
+
 def _ppid_map() -> Dict[int, int]:
     """PID → PPID všech procesů z ``/proc`` (prázdné mimo Linux)."""
     out: Dict[int, int] = {}
@@ -71,13 +88,7 @@ def _ppid_map() -> Dict[int, int]:
     for name in entries:
         if not name.isdigit():
             continue
-        try:
-            with open(f"/proc/{name}/stat", "rb") as fh:
-                stat = fh.read().decode("utf-8", errors="replace")
-        except OSError:
-            continue
-        # comm v závorkách může obsahovat mezery i závorky → parsujeme až za poslední ')'.
-        fields = stat[stat.rfind(")") + 2 :].split()
+        fields = _stat_fields(int(name))
         if len(fields) < 2:
             continue
         with contextlib.suppress(ValueError):
@@ -119,6 +130,43 @@ def _reap_zombies() -> None:
             return
 
 
+def _zombie_children() -> Set[Tuple[int, str]]:
+    """Ukončené a nesklizené přímé děti jako (PID, čas startu); čas odliší znovu použité PID."""
+    try:
+        # Levný dotaz bez sklizení: nečeká-li žádná zombie, neprocházíme celé /proc.
+        if os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
+            return set()
+    except ChildProcessError:
+        return set()
+    me = os.getpid()
+    zombies: Set[Tuple[int, str]] = set()
+    for pid, ppid in _ppid_map().items():
+        if ppid != me:
+            continue
+        fields = _stat_fields(pid)
+        if len(fields) > 19 and fields[0] == "Z":
+            zombies.add((pid, fields[19]))
+    return zombies
+
+
+async def reap_orphans(interval_sec: float = REAP_INTERVAL_SEC) -> None:
+    """Za běhu agenta průběžně sklízí adoptované sirotky; běží do zrušení tasku.
+
+    ``waitpid(-1)`` tu použít nejde: sebral by návratový kód i procesům, které
+    spustilo asyncio (agent, ``opencode api``). Ty si ale asyncio vyzvedne hned
+    v nejbližší iteraci smyčky, takže zombie, která přežije dvě kontroly po
+    sobě, je sirotek.
+    """
+    seen: Set[Tuple[int, str]] = set()
+    while True:
+        await asyncio.sleep(interval_sec)
+        zombies = _zombie_children()
+        for pid, _start in zombies & seen:
+            with contextlib.suppress(ChildProcessError):
+                os.waitpid(pid, os.WNOHANG)
+        seen = zombies - seen
+
+
 def terminate_descendants(grace_sec: float) -> int:
     """SIGTERM všem potomkům tohoto procesu, po ``grace_sec`` SIGKILL zbytku.
 
@@ -146,15 +194,10 @@ def terminate_descendants(grace_sec: float) -> int:
 def _alive(pids: List[int]) -> bool:
     """Je mezi ``pids`` aspoň jeden proces, který není zombie?"""
     for pid in pids:
-        try:
-            with open(f"/proc/{pid}/stat", "rb") as fh:
-                stat = fh.read().decode("utf-8", errors="replace")
-        except OSError:
-            continue
-        state = stat[stat.rfind(")") + 2 :].split(" ", 1)[0]
-        if state != "Z":
+        fields = _stat_fields(pid)
+        if fields and fields[0] != "Z":
             return True
     return False
 
 
-__all__ = ["become_subreaper", "die_with_parent", "descendants", "terminate_descendants"]
+__all__ = ["become_subreaper", "die_with_parent", "descendants", "reap_orphans", "terminate_descendants"]

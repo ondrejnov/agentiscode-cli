@@ -18,6 +18,7 @@ Jednotný event slovník (``AgentEvent.type``):
   - ``reasoning`` {text, message_id?}    (reasoning/thinking — vždy delta)
   - ``tool``      {id, name?, status, input?, title?, output?, error?, message_id?}
   - ``step``      {usage?, cost_usd?, message_id?}  (jeden dokončený turn/message — per-turn usage)
+  - ``background_wait`` {jobs: [{id, kind, title}]}  (OpenCode; prázdný seznam ukončí čekání)
   - ``result``    {session_id?, usage?, cost_usd?, is_error, rate_limited?, rate_limit_resets_at?, rate_limit_type?}
   - ``rate_limit`` {status, resets_at?, rate_limit_type?, is_using_overage?}  (Claude: stav limitů předplatného)
   - ``error``     {message}
@@ -361,6 +362,9 @@ class _ClaudeTranslator:
 class _OpenCodeTranslator:
     """OpenCode v2 ``run --format json`` posílá textové delty a výsledky nástrojů; starty nástrojů doplňuje runner."""
 
+    def __init__(self) -> None:
+        self._waiting = False
+
     def __call__(self, event: OpenCodeEvent) -> List[AgentEvent]:
         t = event.type
         d = event.data
@@ -371,9 +375,24 @@ class _OpenCodeTranslator:
                     {"adapter": OPENCODE, "session_id": d.get("session_id"), "provider": OPENCODE},
                 )
             ]
+        if t == "background_wait":
+            jobs = []
+            for job in d["jobs"]:
+                if not isinstance(job, dict):
+                    continue
+                title = job.get("title") or job.get("kind") or job.get("id")
+                if isinstance(title, str) and title.strip():
+                    jobs.append({"id": job.get("id"), "kind": job.get("kind"), "title": _truncate(title, 240)})
+            self._waiting = bool(jobs)
+            return [AgentEvent("background_wait", {"jobs": jobs})]
         if t == "part":
             part = d.get("part")
-            return self._on_part(part) if isinstance(part, dict) else []
+            events = self._on_part(part) if isinstance(part, dict) else []
+            if self._waiting:
+                # I step-start bez textu znamená, že agent už zase pracuje.
+                self._waiting = False
+                events.insert(0, AgentEvent("background_wait", {"jobs": []}))
+            return events
         if t == "error":
             return [AgentEvent("error", {"message": d.get("message")})]
         if t == "stderr":

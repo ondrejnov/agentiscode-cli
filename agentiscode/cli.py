@@ -42,7 +42,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from agentiscode.core import AgentConfig, AgentEvent, AgentWrapper, normalize_adapter
 from agentiscode.output_schema import OutputSchema, OutputSchemaError
 from agentiscode.procutil import kill_tree, signal_group
-from agentiscode.proctree import become_subreaper, die_with_parent, terminate_descendants
+from agentiscode.proctree import become_subreaper, die_with_parent, reap_orphans, terminate_descendants
 from agentiscode.telemetry import AgentisTelemetry
 
 #: Exit kód, když odpověď agenta neodpovídá ``--output-schema`` ani po opravách.
@@ -137,6 +137,10 @@ class TextRenderer:
             name = self._tool_names.get(call_id, "tool") if isinstance(call_id, str) else "tool"
             err = (data.get("error") or data.get("output") or "").strip()
             self._stderr(f"  ✗ {name}: {err.splitlines()[0] if err else 'chyba'}")
+
+    def _on_background_wait(self, data: Dict[str, Any]) -> None:
+        if data["jobs"]:
+            self._stderr("⏳ Čeká na úlohy na pozadí: " + ", ".join(job["title"] for job in data["jobs"]))
 
     def _on_result(self, data: Dict[str, Any]) -> None:
         usage = data.get("usage") or {}
@@ -482,7 +486,8 @@ async def _run(
 
     # Osiřelí potomci agenta (Bash tool má vlastní session) přejdou pod nás,
     # takže je po smrti agenta pořád najdeme a ukončíme.
-    become_subreaper()
+    # Ty, kteří skončí už za běhu, musíme sklízet sami, jinak se hromadí jako zombie.
+    reaper = asyncio.create_task(reap_orphans()) if become_subreaper() else None
     installed_handlers: list[int] = []
     for signum in (signal.SIGINT, signal.SIGTERM):
         with contextlib.suppress(NotImplementedError, RuntimeError):
@@ -543,6 +548,8 @@ async def _run(
         raise
     finally:
         interrupted = bool(terminating_signal)
+        if reaper is not None:
+            reaper.cancel()
         for signum in installed_handlers:
             with contextlib.suppress(Exception):
                 loop.remove_signal_handler(signum)

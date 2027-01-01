@@ -46,6 +46,7 @@ import os
 import shlex
 import shutil
 import signal
+import time
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Sequence
 
@@ -371,6 +372,7 @@ class OpenCodeRunner:
             yield OpenCodeEvent("error", {"message": "bash nenalezeno v PATH pro lokální spuštění opencode"})
             return
 
+        run_started_ms = time.time_ns() // 1_000_000
         proc = await asyncio.create_subprocess_exec(
             *command_argv(cfg.command, args),
             cwd=cfg.cwd,
@@ -468,7 +470,7 @@ class OpenCodeRunner:
                         yield OpenCodeEvent("error", {"message": f"timeout po {timeout}s"})
                         return
                     if check_at is not None and now >= check_at and self.session_id:
-                        messages = await self._session_messages()
+                        messages = await self._api_list(f"/api/session/{self.session_id}/message")
                         # Během dotazu se agent mohl znovu rozběhnout nebo CLI samo skončit.
                         if pending_read.done():
                             continue
@@ -477,6 +479,19 @@ class OpenCodeRunner:
                             continue
                         error = failed_turn_error(messages)
                         if error is None:
+                            # CLI hlásí background_wait jen při změně počtu úloh.
+                            # Po dalším turnu může pořád čekat na stejný počet.
+                            if (
+                                not waiting_jobs
+                                and messages
+                                and isinstance(messages[0], dict)
+                                and messages[0].get("type") == "idle"
+                                and messages[0].get("outcome") == "succeeded"
+                            ):
+                                jobs = await self._running_jobs(run_started_ms)
+                                if jobs and not pending_read.done() and proc.returncode is None:
+                                    waiting_jobs = jobs
+                                    yield OpenCodeEvent("background_wait", {"jobs": jobs}, session_id=self.session_id)
                             # I po idle/succeeded může výsledek úlohy spustit další turn.
                             check_at = loop.time() + BACKGROUND_CHECK_INTERVAL_SEC
                             continue
@@ -508,8 +523,6 @@ class OpenCodeRunner:
                 if not line_bytes:
                     break
                 if check_at is not None:
-                    # Agent zase pracuje — starý seznam úloh už nemusí platit.
-                    waiting_jobs = []
                     check_at = loop.time() + BACKGROUND_CHECK_INTERVAL_SEC
 
                 line = line_bytes.decode("utf-8", errors="replace").strip()
@@ -530,6 +543,7 @@ class OpenCodeRunner:
                         waiting_jobs = normalized.data.get("jobs") or []
                         check_at = loop.time()
                     elif normalized.type == "part" and self.session_id and kill_handle is None:
+                        waiting_jobs = []
                         part = normalized.data["part"]
                         if part.get("type") == "step-start":
                             tool_starts.ensure_running()
@@ -582,10 +596,23 @@ class OpenCodeRunner:
                     },
                 )
 
-    async def _session_messages(self) -> List[Any]:
-        """Při chybě dotazu na zprávy rozhodne až další kontrola."""
+    async def _running_jobs(self, run_started_ms: int) -> List[Dict[str, Any]]:
+        """Stejně jako opencode run nezahrnuj při --resume starší úlohy session."""
+        jobs = await self._api_list(f"/api/experimental/job?sessionID={self.session_id}&descendants=true")
+        running = []
+        for job in jobs:
+            if not isinstance(job, dict) or job.get("status") != "running":
+                continue
+            timing = job.get("time")
+            started = timing.get("started") if isinstance(timing, dict) else None
+            if isinstance(started, (int, float)) and started >= run_started_ms:
+                running.append({key: job.get(key) for key in ("id", "kind", "title")})
+        return running
+
+    async def _api_list(self, path: str) -> List[Any]:
+        """Při chybě API rozhodne až další kontrola."""
         cfg = self.config
-        args = ["api", *_server_args(cfg.extra_args), "GET", f"/api/session/{self.session_id}/message"]
+        args = ["api", *_server_args(cfg.extra_args), "GET", path]
         try:
             proc = await asyncio.create_subprocess_exec(
                 *command_argv(cfg.command, args),

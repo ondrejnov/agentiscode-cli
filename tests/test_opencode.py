@@ -488,6 +488,20 @@ def test_stream_waits_for_followup_after_successful_turn(monkeypatch, background
     assert result["client"].last_error is None
 
 
+def test_stream_recovers_missing_wait_after_stop_without_including_old_jobs(monkeypatch) -> None:
+    monkeypatch.setattr("agentiscode.runners.opencode.time.time_ns", lambda: 10_000_000)
+    job = {"id": "sh_2", "kind": "shell", "title": "npm run test:browser"}
+    jobs = [
+        {**job, "status": "running", "time": {"started": 12}},
+        {**job, "id": "old", "status": "running", "time": {"started": 1}},
+        {**job, "id": "done", "status": "completed", "time": {"started": 11}},
+    ]
+    result = _run_hanging(monkeypatch, [_FINISHED, jobs, _FINISHED], background_wait=False, followup="done")
+    assert "/api/experimental/job?sessionID=ses_1&descendants=true" in result["api_calls"][1]
+    assert [e.data["jobs"] for e in result["events"] if e.type == "background_wait"] == [[job]]
+    assert result["events"][-1].data["part"]["text"] == "done"
+
+
 def test_stream_detects_later_failure_after_successful_turn(monkeypatch) -> None:
     running = [_FINISHED[1], *_FINISHED]
     failed = [{"type": "idle", "outcome": "failed", "error": _LIMIT_ERROR}]

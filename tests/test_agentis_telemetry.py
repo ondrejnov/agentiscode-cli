@@ -521,6 +521,44 @@ def test_opencode_v2_tool_use_reaches_agentis(tool, arguments, title, result) ->
         assert part["state"]["error"] == result["error"]
 
 
+def test_opencode_background_wait_updates_last_message_until_resume_or_exit() -> None:
+    client = FakeClient()
+    telemetry = AgentisTelemetry(task_id="task-1", prompt="x", adapter="opencode", run_id="run-1", client=client)
+    telemetry.start()
+    runner = OpenCodeRunner()
+    translate = _OpenCodeTranslator()
+
+    def send(**event):
+        events = []
+        for native in runner._normalize({"sessionID": "ses_1", **event}):
+            for unified in translate(native):
+                events.append(unified)
+                telemetry.handle(unified)
+        return events
+
+    send(type="text", part={"type": "text", "text": "OK"})
+    send(type="step_finish", part={"type": "step-finish", "tokens": {"output": 7}})
+    jobs = [{"id": "sh_1", "kind": "shell", "title": "npm run test:browser"}, {"id": "sub", "title": "Review"}]
+    wait = send(type="background_wait", jobs=jobs)
+    assert wait[0].to_payload()["jobs"][0] == jobs[0]
+    messages = client.transcript()
+    assert len(messages) == 2
+    assert messages[-1]["info"]["background_wait"] == ["npm run test:browser", "Review"]
+    assert messages[-1]["info"]["tokens"]["output"] == 7
+    send(type="background_wait", jobs=jobs[:1])
+    assert client.transcript()[-1]["info"]["background_wait"] == ["npm run test:browser"]
+    resume = send(type="step_start", part={"type": "step-start"})
+    assert resume[0].to_payload() == {"type": "background_wait", "jobs": []}
+    assert "background_wait" not in client.transcript()[-1]["info"]
+    send(type="text", part={"type": "text", "text": "Done"})
+    send(type="step_finish", part={"type": "step-finish", "tokens": {}})
+    send(type="background_wait", jobs=jobs[1:])
+    telemetry.finish()
+    info = client.transcript()[-1]["info"]
+    assert "background_wait" not in info
+    assert info["finish"] == "stop"
+
+
 def test_telemetry_stores_completed_tool_without_running_event() -> None:
     client = FakeClient()
     telemetry = AgentisTelemetry(task_id="task-1", prompt="x", adapter="opencode", run_id="run-existing", client=client)

@@ -69,6 +69,8 @@ def _unified_to_native(event: AgentEvent) -> Optional[ClaudeEvent]:
         return ClaudeEvent("text", {"text": d.get("text") or ""})
     if t == "reasoning":
         return ClaudeEvent("thinking", {"text": d.get("text") or ""})
+    if t == "background_wait":
+        return ClaudeEvent("background_wait", {"titles": [job["title"] for job in d["jobs"]]})
     if t == "tool":
         status = d.get("status")
         if status == "running" and d.get("background_task_id"):

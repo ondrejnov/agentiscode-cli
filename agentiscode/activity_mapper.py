@@ -293,6 +293,7 @@ class ClaudeActivityMapper:
             "tool_result": self._on_tool_result,
             "assistant_message": self._on_assistant_message,
             "step_finish": self._on_step_finish,
+            "background_wait": self._on_background_wait,
             "result": self._on_result,
             # text/thinking/tool_use/tool_result skládají obsah zprávy;
             # assistant_message slouží jen k zápisu per-turn tokenů (usage).
@@ -643,6 +644,22 @@ class ClaudeActivityMapper:
             data.get("usage"), data.get("cost_usd"), "tool-calls", tools_done=data.get("tools_done", True)
         )
 
+    def _on_background_wait(self, data: Dict[str, Any]) -> bool:
+        # Aktualizuj poslední odpověď, bez nové zprávy nebo změny tokenů.
+        if self._assistant is None:
+            return False
+        idx = self._assistant.msg_idx
+        info = self._messages[idx]["info"]
+        titles = data["titles"]
+        if info.get("background_wait", []) == titles:
+            return False
+        if titles:
+            info["background_wait"] = titles
+        else:
+            info.pop("background_wait", None)
+        self._dirty.add(idx)
+        return True
+
     def _on_result(self, data: Dict[str, Any]) -> bool:
         if self._tokens_from_steps:
             # Per-turn tokeny už máme; finální `result` je kumulativní a jen by je
@@ -660,6 +677,7 @@ class ClaudeActivityMapper:
         info = self._messages[-1]["info"]
         if info["role"] != "assistant" or info.get("finish") not in (None, "tool-calls"):
             return False
+        info.pop("background_wait", None)
         info["time"].setdefault("completed", _now())
         info["finish"] = "stop"
         self._dirty.add(len(self._messages) - 1)
