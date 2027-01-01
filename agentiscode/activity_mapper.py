@@ -456,6 +456,9 @@ class ClaudeActivityMapper:
         parts = self._messages[state.msg_idx]["parts"]
         tool_name = data.get("name") or ""
         normalized_input, title = _normalize_tool_input(tool_name, data.get("input"), self.cwd)
+        if tool_name == "Agent":
+            # Agentis vnořuje session subagenta jen pod nástroj `task` (název z OpenCode).
+            tool_name = "task"
         now = _now()
         parts.append(
             {
@@ -711,6 +714,19 @@ class ClaudeActivityMapper:
                 self._dirty.add(msg_idx)
                 changed = True
         return changed
+
+    def tool_state(self, call_id: str) -> Optional[Dict[str, Any]]:
+        """Stav nástroje podle ``callID``, nebo ``None``, když v transcriptu není."""
+        part = self._find_tool_part(call_id)
+        return part["state"] if part is not None else None
+
+    def link_subagent(self, call_id: str, session_id: str) -> None:
+        """Zapíše k nástroji session subagenta, kterou pod ním Agentis zobrazí."""
+        msg_idx, part = self._find_tool_entry(call_id)
+        if part is None or msg_idx is None:
+            return
+        part["state"]["metadata"] = {**(part["state"].get("metadata") or {}), "sessionId": session_id}
+        self._dirty.add(msg_idx)
 
     # ------------------------------------------------------------------
     # Util

@@ -49,6 +49,9 @@ class _SessionTelemetryState:
     bound: bool = False
     step_seen: bool = False
     model: Optional[str] = None
+    # Jen subagent Claude: titulek a session, ze které byl spuštěn.
+    title: Optional[str] = None
+    parent_session_id: Optional[str] = None
 
 
 def _unified_to_native(event: AgentEvent) -> Optional[ClaudeEvent]:
@@ -241,7 +244,7 @@ class AgentisTelemetry:
     def _handle(self, event: AgentEvent) -> None:
         event_session_id = event.data.get("session_id")
         if not isinstance(event_session_id, str) or not event_session_id:
-            event_session_id = self.session_id
+            event_session_id = self._claude_event_session(event)
 
         state = self._sessions.get(event_session_id) if event_session_id else None
         if event.type == "session" and event_session_id and state is None:
@@ -302,6 +305,65 @@ class AgentisTelemetry:
             return
         if state.mapper.consume(native) and state.bound:
             self._schedule_push(event_session_id, state)
+        if event.type == "tool" and event.data.get("status") in ("completed", "error"):
+            self._mark_subagent_finished(state, event.data.get("id"))
+
+    def _claude_event_session(self, event: AgentEvent) -> Optional[str]:
+        """Session, do které patří event bez vlastního ``session_id``.
+
+        Claude posílá eventy subagentů se session id hlavního agenta a odlišuje je
+        jen přes ``parent_tool_use_id``. Každý subagent tu proto dostane vlastní
+        session, kterou Agentis zobrazí pod nástrojem, jenž ho spustil.
+        """
+        data = event.data
+        if self.session_id is None or event.type not in {"text", "reasoning", "tool", "step"}:
+            return self.session_id
+        parent_tool_id = data.get("parent_tool_use_id")
+        if not parent_tool_id:
+            # Konec úlohy na pozadí neříká, že ji spustil subagent → najdi ji podle id nástroje.
+            owner = self._tool_session(data.get("id")) if event.type == "tool" else None
+            return owner or self.session_id
+
+        session_id = data.get("agent_id") or parent_tool_id
+        if session_id not in self._sessions:
+            parent_session_id = self._tool_session(parent_tool_id) or self.session_id
+            parent = self._sessions[parent_session_id]
+            tool_state = parent.mapper.tool_state(parent_tool_id) or {}
+            prompt = (tool_state.get("input") or {}).get("prompt")
+            mapper = ClaudeActivityMapper(
+                prompt=prompt if isinstance(prompt, str) else "",
+                mode=self._mode,
+                agent=self.adapter,
+                provider_id=parent.mapper.provider_id,
+                cwd=parent.mapper.cwd,
+                session_id_hint=session_id,
+            )
+            mapper.model_id = data.get("model")
+            self._sessions[session_id] = _SessionTelemetryState(
+                mapper=mapper,
+                model=data.get("model"),
+                title=tool_state.get("title"),
+                parent_session_id=parent_session_id,
+            )
+            parent.mapper.link_subagent(parent_tool_id, session_id)
+            if parent.bound and parent.mapper.has_dirty:
+                self._schedule_push(parent_session_id, parent)
+        return session_id
+
+    def _tool_session(self, tool_id: Any) -> Optional[str]:
+        if not isinstance(tool_id, str):
+            return None
+        for session_id, state in self._sessions.items():
+            if state.mapper.tool_state(tool_id) is not None:
+                return session_id
+        return None
+
+    def _mark_subagent_finished(self, parent: _SessionTelemetryState, tool_id: Any) -> None:
+        tool_state = parent.mapper.tool_state(tool_id) or {}
+        session_id = (tool_state.get("metadata") or {}).get("sessionId")
+        child = self._sessions.get(session_id) if session_id else None
+        if child is not None and child.mapper.mark_finished() and child.bound:
+            self._schedule_push(session_id, child)
 
     def finish(self) -> None:
         """Dopošle zbylou aktivitu a uzavře run.
@@ -374,7 +436,7 @@ class AgentisTelemetry:
         # Agentis hledá run podle session_id, takže binding musí proběhnout dřív,
         # než dává smysl posílat `session.store_activity_log`.
         params: dict[str, Any] = {"run_id": self.run_id, "session_id": session_id, "primary": primary}
-        # Titulek a rodič patří jen hlavní session tohoto běhu (ne vnořeným subagentům uvnitř ní).
+        # Titulek a rodič z CLI patří jen hlavní session tohoto běhu (ne vnořeným subagentům uvnitř ní).
         if session_id == self.session_id:
             if self.session_title:
                 params["title"] = self.session_title
@@ -385,6 +447,12 @@ class AgentisTelemetry:
                 params["model"] = state.model or self.model
             if self.effort:
                 params["effort"] = self.effort
+        elif state.parent_session_id:
+            params["parent_session_id"] = state.parent_session_id
+            if state.title:
+                params["title"] = state.title
+            if state.model:
+                params["model"] = state.model
         state.bound = self._call_succeeded("run.store_session_id", params)
         if state.bound and state.mapper.has_dirty:
             self._schedule_push(session_id, state)

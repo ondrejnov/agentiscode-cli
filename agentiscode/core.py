@@ -28,6 +28,10 @@ Jednotný event slovník (``AgentEvent.type``):
 event patří — díky němu lze ``text``/``reasoning``/``tool`` složit do jedné
 zprávy a ``step`` (usage) započítat jen jednou per zpráva.
 
+Eventy subagentů (Claude nástroj ``Agent``) nesou navíc ``parent_tool_use_id``
+(volání nástroje, které subagenta spustilo), ``agent_id`` a ``model``. Claude pro
+ně používá stejné session id jako pro hlavního agenta.
+
 ``step`` se vydává po každém dokončeném assistant turnu. OpenCode a Claude
 hlásí usage daného turnu, ``codex exec resume`` součet za celou session.
 
@@ -214,6 +218,19 @@ class _ClaudeTranslator:
         self._steps_seen: set[str] = set()
 
     def __call__(self, event: ClaudeEvent) -> List[AgentEvent]:
+        events = self._translate(event)
+        raw = event.raw or {}
+        if raw.get("parent_tool_use_id"):
+            subagent = {
+                "parent_tool_use_id": raw["parent_tool_use_id"],
+                "agent_id": raw.get("agent_id"),
+                "model": (raw.get("message") or {}).get("model"),
+            }
+            for unified in events:
+                unified.data.update({key: value for key, value in subagent.items() if value})
+        return events
+
+    def _translate(self, event: ClaudeEvent) -> List[AgentEvent]:
         t = event.type
         d = event.data
         msg_id = d.get("message_id")

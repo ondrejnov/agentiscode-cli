@@ -4,7 +4,9 @@ from typing import Any
 
 import pytest
 
-from agentiscode.core import AgentEvent, _OpenCodeTranslator
+from agentiscode.cli import OutputRecorder
+from agentiscode.core import AgentEvent, _ClaudeTranslator, _OpenCodeTranslator
+from agentiscode.runners.claude import ClaudeCodeClient
 from agentiscode.runners.opencode import OpenCodeRunner
 from agentiscode.telemetry import AgentisTelemetry, _unified_to_native
 
@@ -918,3 +920,123 @@ def test_telemetry_keeps_claude_tool_running_until_its_result() -> None:
     assert feed(tool_use("t2")) == {"t1": "running", "t2": "running"}
     assert feed(tool_result("t2")) == {"t1": "running", "t2": "completed"}
     assert feed(tool_result("t1")) == {"t1": "completed", "t2": "completed"}
+
+
+def _claude_line(kind: str, block: dict[str, Any], *, parent: str | None = None, agent: str | None = None, msg: str = "") -> dict[str, Any]:
+    message: dict[str, Any] = {"role": kind, "content": [block]}
+    if kind == "assistant":
+        message.update(id=msg, model="haiku" if parent else "opus", usage={"input_tokens": 1, "output_tokens": 1})
+    line = {"type": kind, "message": message, "session_id": "ses-main", "parent_tool_use_id": parent}
+    return {**line, "agent_id": agent} if agent else line
+
+
+def _tool_use(tool_id: str, name: str, **tool_input: Any) -> dict[str, Any]:
+    return {"type": "tool_use", "id": tool_id, "name": name, "input": tool_input}
+
+
+def _tool_result(tool_id: str, content: str) -> dict[str, Any]:
+    return {"type": "tool_result", "tool_use_id": tool_id, "content": content}
+
+
+def _run_claude_lines(lines: list[dict[str, Any]]) -> tuple[FakeClient, AgentisTelemetry]:
+    client = FakeClient()
+    telemetry = AgentisTelemetry(
+        task_id="task-1", prompt="Delegate", adapter="claude", run_id="run-1", last_message_to_comment=True, client=client
+    )
+    telemetry.start()
+    runner, translate = ClaudeCodeClient(), _ClaudeTranslator()
+    for line in [{"type": "system", "subtype": "init", "session_id": "ses-main", "model": "opus"}, *lines]:
+        for native in runner._normalize(line):
+            for event in translate(native):
+                telemetry.handle(event)
+    return client, telemetry
+
+
+def _tools(client: FakeClient, session_id: str) -> dict[str, dict[str, Any]]:
+    return {
+        part["callID"]: part
+        for message in client.transcript(session_id)
+        for part in message["parts"]
+        if part["type"] == "tool"
+    }
+
+
+@pytest.mark.parametrize("with_agent_id", [True, False])
+def test_claude_parallel_subagents_get_own_sessions_linked_to_their_tool(with_agent_id) -> None:
+    a, b = ("agent-a", "agent-b") if with_agent_id else (None, None)
+    client, telemetry = _run_claude_lines(
+        [
+            _claude_line("assistant", _tool_use("call-a", "Agent", description="Walls", prompt="Do walls"), msg="m1"),
+            _claude_line("assistant", _tool_use("call-b", "Agent", description="Garage", prompt="Do garage"), msg="m1"),
+            # druhý subagent začne dřív a eventy se prokládají
+            _claude_line("assistant", _tool_use("bash-b", "Bash", command="b"), parent="call-b", agent=b, msg="m2"),
+            _claude_line("assistant", _tool_use("bash-a", "Bash", command="a"), parent="call-a", agent=a, msg="m3"),
+            _claude_line("user", _tool_result("bash-b", "out b"), parent="call-b", agent=b),
+            _claude_line("user", _tool_result("bash-a", "out a"), parent="call-a", agent=a),
+            _claude_line("assistant", {"type": "text", "text": "subagent text"}, parent="call-a", agent=a, msg="m4"),
+        ]
+    )
+    session_a, session_b = a or "call-a", b or "call-b"
+
+    main = _tools(client, "ses-main")
+    assert {call: (part["tool"], part["state"]["status"]) for call, part in main.items()} == {
+        "call-a": ("task", "running"),
+        "call-b": ("task", "running"),
+    }
+    assert main["call-a"]["state"]["metadata"]["sessionId"] == session_a
+    assert main["call-b"]["state"]["metadata"]["sessionId"] == session_b
+    assert {call: part["state"]["output"] for call, part in _tools(client, session_a).items()} == {"bash-a": "out a"}
+    assert {call: part["state"]["output"] for call, part in _tools(client, session_b).items()} == {"bash-b": "out b"}
+    assert client.transcript(session_a)[0]["parts"][0]["text"] == "Do walls"
+    assert [c["params"] for c in client.calls if c["method"] == "run.store_session_id"][1:] == [
+        {
+            "run_id": "run-1",
+            "session_id": session_id,
+            "primary": False,
+            "parent_session_id": "ses-main",
+            "title": title,
+            "model": "haiku",
+        }
+        for session_id, title in ((session_b, "Garage"), (session_a, "Walls"))
+    ]
+
+    assert not _is_session_finished(client.transcript(session_a))
+    for native in ClaudeCodeClient()._normalize(_claude_line("user", _tool_result("call-a", "report"))):
+        for event in _ClaudeTranslator()(native):
+            telemetry.handle(event)
+    assert _is_session_finished(client.transcript(session_a))
+    assert _tools(client, "ses-main")["call-a"]["state"]["metadata"]["sessionId"] == session_a
+
+    telemetry.finish()
+    assert "task.add_agent_comment" not in client.methods()  # text subagenta není finální odpověď
+
+
+def test_claude_nested_subagent_and_its_background_bash_stay_in_their_session() -> None:
+    launched = _claude_line("user", _tool_result("bash", "started"), parent="call-inner", agent="inner")
+    launched["tool_use_result"] = {"backgroundTaskId": "bg-1"}
+    client, _ = _run_claude_lines(
+        [
+            _claude_line("assistant", _tool_use("call-outer", "Agent", prompt="outer"), msg="m1"),
+            _claude_line("assistant", _tool_use("call-inner", "Agent", prompt="inner"), parent="call-outer", agent="outer", msg="m2"),
+            _claude_line("assistant", _tool_use("bash", "Bash", command="x"), parent="call-inner", agent="inner", msg="m3"),
+            launched,
+            # konec úlohy na pozadí přijde bez parent_tool_use_id
+            {"type": "system", "subtype": "task_notification", "task_id": "bg-1", "tool_use_id": "bash", "status": "completed"},
+        ]
+    )
+
+    assert _tools(client, "outer")["call-inner"]["state"]["metadata"]["sessionId"] == "inner"
+    assert _tools(client, "inner")["bash"]["state"]["status"] == "completed"
+    parents = {
+        c["params"]["session_id"]: c["params"].get("parent_session_id")
+        for c in client.calls
+        if c["method"] == "run.store_session_id"
+    }
+    assert parents == {"ses-main": None, "outer": "ses-main", "inner": "outer"}
+
+
+def test_subagent_text_is_not_final_output(tmp_path) -> None:
+    recorder = OutputRecorder(final_path=str(tmp_path / "final"))
+    recorder.handle(AgentEvent("text", {"text": "Answer"}))
+    recorder.handle(AgentEvent("text", {"text": "subagent", "parent_tool_use_id": "call-a"}))
+    assert recorder.final_text() == "Answer"

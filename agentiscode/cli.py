@@ -112,6 +112,10 @@ class TextRenderer:
         text = data.get("text") or ""
         if not text:
             return
+        if data.get("parent_tool_use_id"):
+            # Text subagenta není odpověď agenta.
+            self._stderr(f"  {text}", dim=True)
+            return
         sys.stdout.write(text)
         if data.get("phase") == "commentary":
             sys.stdout.write("\n")
@@ -216,6 +220,9 @@ class OutputRecorder:
         self._final_discarded = True
 
     def handle(self, event: AgentEvent) -> None:
+        if event.data.get("parent_tool_use_id"):
+            # Subagent do finální odpovědi hlavního agenta nepatří.
+            return
         if event.type == "text" and event.data.get("phase") != "commentary":
             text = event.data.get("text")
             if isinstance(text, str) and text:

@@ -96,6 +96,10 @@ keeps the run open. Claude starts another turn when the task reports, and only t
 usage summed over all turns. Claude Code itself limits how long it waits; set `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`
 (milliseconds, `0` = no limit) to change that. `--timeout` still applies to the whole run.
 
+Claude reports subagent activity under the main agent's session ID. Events from a subagent therefore carry
+`parent_tool_use_id` (the `Agent` call that started it), `agent_id`, and `model`. In Agentis each subagent gets its own
+session nested under that call, and its text is never part of the final answer.
+
 When a Claude run fails because the subscription limit is exhausted, the `result` carries `"rate_limited": true`,
 `rate_limit_resets_at` (ISO 8601 UTC) and `rate_limit_type`, and the command exits with code `4` (see
 [Usage Limits](#usage-limits)).
